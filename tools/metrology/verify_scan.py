@@ -313,8 +313,8 @@ def generate_verification_plot(
         else:
             vmin, vmax = -400.0, 400.0
     else:
-        cap_z_um = res_cap.grid.filtered * 1000.0
-        ref_z_um = res_ref.grid.filtered * 1000.0
+        cap_z_um = res_cap.grid * 1000.0
+        ref_z_um = res_ref.grid * 1000.0
         vmin, vmax = None, None
 
     im1 = ax1.imshow(cap_z_um, cmap="turbo", origin="lower", vmin=vmin, vmax=vmax)
