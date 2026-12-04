@@ -97,9 +97,24 @@ parser.add_argument("--recon-mode", choices=("phase", "gray"), default="phase",
 parser.add_argument("--phase-period", type=int, default=16, help="Fringe period for phase reconstruction (default: 16)")
 parser.add_argument("--phase-steps", type=int, default=8, help="Phase shift steps (default: 8)")
 parser.add_argument("--gray-bits", type=int, default=5, help="Coarse Gray-code bits (default: 5)")
-parser.add_argument("--checkerboard", default="10x6",
-                    help="Calibration checkerboard inner corners as COLSxROWS")
-parser.add_argument("--square-size-mm", type=float, default=10.0)
+parser.add_argument("--squares-x", type=int, default=10,
+                    help="ChArUco board squares along X (default: 10)")
+parser.add_argument("--squares-y", type=int, default=7,
+                    help="ChArUco board squares along Y (default: 7)")
+parser.add_argument("--square-size-mm", type=float, default=10.0,
+                    help="ChArUco square size in mm (default: 10.0)")
+parser.add_argument("--marker-size-mm", type=float, default=7.0,
+                    help="ChArUco ArUco marker size in mm (default: 7.0)")
+parser.add_argument("--calib-exposure", type=int, default=250, metavar="US",
+                    help="Camera exposure in microseconds during calibration (default: 250)")
+parser.add_argument("--calib-min-corners", type=int, default=40,
+                    help="Minimum common ChArUco corners required per calibration frame (default: 40)")
+parser.add_argument("--calib-min-sharpness", type=float, default=100.0,
+                    help="Minimum board ROI Laplacian sharpness in both cameras (default: 100.0)")
+parser.add_argument("--calib-min-coverage-x", type=float, default=0.55,
+                    help="Minimum fraction of ChArUco board width covered by common corners (default: 0.55)")
+parser.add_argument("--calib-min-coverage-y", type=float, default=0.55,
+                    help="Minimum fraction of ChArUco board height covered by common corners (default: 0.55)")
 parser.add_argument("--calib-min-frames", type=int, default=10)
 parser.add_argument("--calib-max-frames", type=int, default=20)
 parser.add_argument("--serial-port", default="/dev/ttyUSB0")
@@ -112,11 +127,6 @@ parser.add_argument("--min-baseline-mm", type=float, default=20.0)
 parser.add_argument("--max-baseline-mm", type=float, default=200.0)
 args = parser.parse_args()
 
-
-def parse_checkerboard(value):
-    cols, rows = value.lower().split("x", 1)
-    return int(cols), int(rows)
-
 # -------------------------------
 # Configuration
 # -------------------------------
@@ -126,12 +136,27 @@ CAPTURE_DIR_RIGHT = CAPTURE_ROOT / "right"
 
 CALIB_DIR_LEFT = DATA_DIR / "calibration" / "left"
 CALIB_DIR_RIGHT = DATA_DIR / "calibration" / "right"
+CALIB_DEBUG_DIR = DATA_DIR / "calibration" / "debug"
 CALIB_OUT = project_path(args.calib)
 
-CHECKERBOARD = parse_checkerboard(args.checkerboard)
+CHARUCO_SQUARES_X = args.squares_x
+CHARUCO_SQUARES_Y = args.squares_y
 SQUARE_SIZE_MM = args.square_size_mm
+MARKER_SIZE_MM = args.marker_size_mm
 MIN_CALIB_FRAMES = args.calib_min_frames
 MAX_CALIB_FRAMES = args.calib_max_frames
+
+CHARUCO_DICT = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+CHARUCO_BOARD = cv2.aruco.CharucoBoard(
+    (CHARUCO_SQUARES_X, CHARUCO_SQUARES_Y),
+    SQUARE_SIZE_MM,
+    MARKER_SIZE_MM,
+    CHARUCO_DICT,
+)
+CHARUCO_DETECTOR = cv2.aruco.CharucoDetector(CHARUCO_BOARD)
+CHARUCO_BOARD_POINTS = CHARUCO_BOARD.getChessboardCorners()
+CHARUCO_BOARD_WIDTH_MM = (CHARUCO_SQUARES_X - 1) * SQUARE_SIZE_MM
+CHARUCO_BOARD_HEIGHT_MM = (CHARUCO_SQUARES_Y - 1) * SQUARE_SIZE_MM
 
 SERIAL_PORT = args.serial_port
 SERIAL_BAUD = 115200
@@ -149,6 +174,7 @@ CAPTURE_DIR_LEFT.mkdir(parents=True, exist_ok=True)
 CAPTURE_DIR_RIGHT.mkdir(parents=True, exist_ok=True)
 CALIB_DIR_LEFT.mkdir(parents=True, exist_ok=True)
 CALIB_DIR_RIGHT.mkdir(parents=True, exist_ok=True)
+CALIB_DEBUG_DIR.mkdir(parents=True, exist_ok=True)
 CALIB_OUT.parent.mkdir(parents=True, exist_ok=True)
 
 camera_left = None
@@ -651,24 +677,70 @@ def run_postprocess():
             print(f"Warning: verification comparison failed: {e}")
 
 
-def detect_checkerboard(gray):
-    flags = cv2.CALIB_CB_NORMALIZE_IMAGE | cv2.CALIB_CB_EXHAUSTIVE | cv2.CALIB_CB_ACCURACY
-    try:
-        found, corners = cv2.findChessboardCornersSB(gray, CHECKERBOARD, flags)
-        if found:
-            return True, corners
-    except Exception:
-        pass
+def set_cameras_exposure(exposure_us):
+    for label, cam in (("LEFT", camera_left), ("RIGHT", camera_right)):
+        if cam is None or not cam.IsOpen():
+            continue
+        try:
+            cam.ExposureTime.SetValue(float(exposure_us))
+        except Exception as e:
+            print(f"[{label}] Failed to set exposure to {exposure_us}us: {e}")
 
-    found, corners = cv2.findChessboardCorners(gray, CHECKERBOARD)
-    if found:
-        criteria = (
-            cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER,
-            30,
-            0.001,
-        )
-        cv2.cornerSubPix(gray, corners, (11, 11), (-1, -1), criteria)
-    return found, corners
+
+def detect_charuco(gray):
+    charuco_corners, charuco_ids, marker_corners, marker_ids = CHARUCO_DETECTOR.detectBoard(gray)
+    if charuco_corners is None or charuco_ids is None:
+        return None, None, marker_corners, marker_ids
+    return (
+        charuco_corners.astype(np.float32),
+        charuco_ids.reshape(-1).astype(np.int32),
+        marker_corners,
+        marker_ids,
+    )
+
+
+def draw_charuco_debug(image, charuco_corners, charuco_ids, marker_corners, marker_ids):
+    out = image.copy()
+    if marker_ids is not None and len(marker_ids):
+        cv2.aruco.drawDetectedMarkers(out, marker_corners, marker_ids)
+    if charuco_corners is not None and charuco_ids is not None and len(charuco_ids):
+        cv2.aruco.drawDetectedCornersCharuco(out, charuco_corners, charuco_ids)
+    return out
+
+
+def charuco_detection_roi(gray, charuco_corners, marker_corners, pad=20):
+    points = []
+    if charuco_corners is not None and len(charuco_corners):
+        points.append(charuco_corners.reshape(-1, 2))
+    if marker_corners is not None and len(marker_corners):
+        points.append(np.concatenate([c.reshape(-1, 2) for c in marker_corners], axis=0))
+    if not points:
+        return gray, (0, 0, gray.shape[1], gray.shape[0])
+
+    pts = np.concatenate(points, axis=0)
+    h, w = gray.shape[:2]
+    x0 = max(0, int(np.floor(pts[:, 0].min())) - pad)
+    y0 = max(0, int(np.floor(pts[:, 1].min())) - pad)
+    x1 = min(w, int(np.ceil(pts[:, 0].max())) + pad)
+    y1 = min(h, int(np.ceil(pts[:, 1].max())) + pad)
+    return gray[y0:y1, x0:x1], (x0, y0, x1, y1)
+
+
+def charuco_common_coverage(common_ids):
+    obj = CHARUCO_BOARD_POINTS[common_ids]
+    if len(obj) == 0:
+        return 0.0, 0.0
+    coverage_x = (
+        float(obj[:, 0].max() - obj[:, 0].min()) / CHARUCO_BOARD_WIDTH_MM
+        if CHARUCO_BOARD_WIDTH_MM
+        else 0.0
+    )
+    coverage_y = (
+        float(obj[:, 1].max() - obj[:, 1].min()) / CHARUCO_BOARD_HEIGHT_MM
+        if CHARUCO_BOARD_HEIGHT_MM
+        else 0.0
+    )
+    return coverage_x, coverage_y
 
 
 def compute_rectified_y_error(imgpoints_l, imgpoints_r, mtx_l, dist_l, mtx_r, dist_r, image_size, R, T):
@@ -725,7 +797,12 @@ last_scan_end = 0.0
 SCAN_COOLDOWN_S = 1.0
 
 calibration_mode = False
+calib_capturing = False
 calib_frame_count = 0
+calib_objpoints = []
+calib_pts_l = []
+calib_pts_r = []
+calib_img_size = None
 
 def run_scan():
     global scan_in_progress, scan_count, last_scan_end
@@ -927,7 +1004,7 @@ def send_status(msg: str) -> None:
 
 
 def enter_calibration_mode():
-    global calibration_mode, calib_frame_count
+    global calibration_mode, calib_frame_count, calib_objpoints, calib_pts_l, calib_pts_r, calib_img_size
 
     if calibration_mode:
         print("Already in calibration mode")
@@ -937,15 +1014,22 @@ def enter_calibration_mode():
         print("Cannot enter calibration mode: scan in progress")
         return
 
-    print("\n=== Entering calibration mode ===")
+    print("\n=== Entering ChArUco calibration mode ===")
     clear_directory(CALIB_DIR_LEFT)
     clear_directory(CALIB_DIR_RIGHT)
     calib_frame_count = 0
+    calib_objpoints = []
+    calib_pts_l = []
+    calib_pts_r = []
+    calib_img_size = None
+
+    set_cameras_exposure(args.calib_exposure)
 
     try:
         proj.start_calibration(args.brightness)
     except Exception as e:
         print(f"Projector switch failed: {e}")
+        set_cameras_exposure(args.exposure)
         send_status("CALIB_FAIL")
         return
 
@@ -956,140 +1040,168 @@ def enter_calibration_mode():
     flush_stale_frames(camera_right, "RIGHT")
 
     calibration_mode = True
-    print(f"Projector showing checkerboard. CALIB_TRIGGER to capture (need {MIN_CALIB_FRAMES}-{MAX_CALIB_FRAMES}), CALIB_OFF to compute/save.")
+    print(
+        f"ChArUco calibration ready ({CHARUCO_SQUARES_X}x{CHARUCO_SQUARES_Y}, "
+        f"{SQUARE_SIZE_MM:g}mm square, {MARKER_SIZE_MM:g}mm marker, exposure={args.calib_exposure}us). "
+        f"CALIB_TRIGGER to capture (need {MIN_CALIB_FRAMES}-{MAX_CALIB_FRAMES}), CALIB_OFF to compute/save."
+    )
     send_status("CALIB_MODE")
 
 
 def capture_calibration_frame():
-    global calib_frame_count
+    global calib_capturing, calib_frame_count, calib_img_size
 
     if scan_in_progress:
         print("Capture ignored: scan in progress")
         return
-
-    print(f"\nCalib frame {calib_frame_count + 1}/{MAX_CALIB_FRAMES}")
-
-    flush_stale_frames(camera_left, "LEFT")
-    flush_stale_frames(camera_right, "RIGHT")
-
-    lines_low = wait_for_trigger_lines_low()
-    print(f"  Line1 before pulse: L={get_line1_status(camera_left)} R={get_line1_status(camera_right)} (wait_low={'OK' if lines_low else 'TIMEOUT'})")
-
-    fire_trigger()
-    print(f"  Line1 after  pulse: L={get_line1_status(camera_left)} R={get_line1_status(camera_right)}")
-
-    try:
-        grab_left = camera_left.RetrieveResult(CALIB_FRAME_TIMEOUT_MS, pylon.TimeoutHandling_ThrowException)
-        grab_right = camera_right.RetrieveResult(CALIB_FRAME_TIMEOUT_MS, pylon.TimeoutHandling_ThrowException)
-    except Exception as e:
-        print(f"  TIMEOUT — camera did not trigger within {CALIB_FRAME_TIMEOUT_MS}ms: {e}")
-        print(f"  Line1 after timeout: L={get_line1_status(camera_left)} R={get_line1_status(camera_right)}")
-        print("  → Projector may not be firing TRIG_OUT in calibration sequence")
-        send_status("FRAME ERR")
+    if calib_capturing:
+        print("Capture ignored: calibration capture already in progress")
         return
 
-    print(f"  GrabSucceeded: L={grab_left.GrabSucceeded()} R={grab_right.GrabSucceeded()}")
+    calib_capturing = True
+    try:
+        print(f"\nCalib frame {calib_frame_count + 1}/{MAX_CALIB_FRAMES}")
 
-    if not (grab_left.GrabSucceeded() and grab_right.GrabSucceeded()):
-        print(f"  Grab failed — L error: {grab_left.GetErrorDescription()}  R error: {grab_right.GetErrorDescription()}")
+        flush_stale_frames(camera_left, "LEFT")
+        flush_stale_frames(camera_right, "RIGHT")
+
+        lines_low = wait_for_trigger_lines_low()
+        print(f"  Line1 before pulse: L={get_line1_status(camera_left)} R={get_line1_status(camera_right)} (wait_low={'OK' if lines_low else 'TIMEOUT'})")
+
+        fire_trigger()
+        print(f"  Line1 after  pulse: L={get_line1_status(camera_left)} R={get_line1_status(camera_right)}")
+
+        try:
+            grab_left = camera_left.RetrieveResult(CALIB_FRAME_TIMEOUT_MS, pylon.TimeoutHandling_ThrowException)
+            grab_right = camera_right.RetrieveResult(CALIB_FRAME_TIMEOUT_MS, pylon.TimeoutHandling_ThrowException)
+        except Exception as e:
+            print(f"  TIMEOUT — camera did not trigger within {CALIB_FRAME_TIMEOUT_MS}ms: {e}")
+            print(f"  Line1 after timeout: L={get_line1_status(camera_left)} R={get_line1_status(camera_right)}")
+            print("  → Projector may not be firing TRIG_OUT in calibration sequence")
+            send_status("FRAME ERR")
+            return
+
+        print(f"  GrabSucceeded: L={grab_left.GrabSucceeded()} R={grab_right.GrabSucceeded()}")
+
+        if not (grab_left.GrabSucceeded() and grab_right.GrabSucceeded()):
+            print(f"  Grab failed — L error: {grab_left.GetErrorDescription()}  R error: {grab_right.GetErrorDescription()}")
+            grab_left.Release()
+            grab_right.Release()
+            send_status("FRAME ERR")
+            return
+
+        img_left = converter_left.Convert(grab_left).GetArray()
+        img_right = converter_right.Convert(grab_right).GetArray()
         grab_left.Release()
         grab_right.Release()
-        send_status("FRAME ERR")
-        return
 
-    img_left = converter_left.Convert(grab_left).GetArray()
-    img_right = converter_right.Convert(grab_right).GetArray()
-    grab_left.Release()
-    grab_right.Release()
+        gray_l = cv2.cvtColor(img_left, cv2.COLOR_BGR2GRAY)
+        gray_r = cv2.cvtColor(img_right, cv2.COLOR_BGR2GRAY)
+        if calib_img_size is None:
+            calib_img_size = gray_l.shape[::-1]
 
-    print(f"  Image shape: L={img_left.shape} R={img_right.shape}")
-    print(f"  Brightness:  L_mean={img_left.mean():.1f} R_mean={img_right.mean():.1f}")
+        corners_l, ids_l, marker_corners_l, marker_ids_l = detect_charuco(gray_l)
+        corners_r, ids_r, marker_corners_r, marker_ids_r = detect_charuco(gray_r)
+        n_l = 0 if ids_l is None else len(ids_l)
+        n_r = 0 if ids_r is None else len(ids_r)
 
-    gray_l = cv2.cvtColor(img_left, cv2.COLOR_BGR2GRAY)
-    gray_r = cv2.cvtColor(img_right, cv2.COLOR_BGR2GRAY)
-    ret_l, _ = detect_checkerboard(gray_l)
-    ret_r, _ = detect_checkerboard(gray_r)
+        crop_l, _ = charuco_detection_roi(gray_l, corners_l, marker_corners_l)
+        crop_r, _ = charuco_detection_roi(gray_r, corners_r, marker_corners_r)
+        sharp_l = cv2.Laplacian(crop_l, cv2.CV_64F).var()
+        sharp_r = cv2.Laplacian(crop_r, cv2.CV_64F).var()
 
-    print(f"  Corners ({CHECKERBOARD}): L={ret_l} R={ret_r}")
+        print(f"  Image shape: L={img_left.shape} R={img_right.shape}")
+        print(f"  Board brightness: L_mean={crop_l.mean():.1f} R_mean={crop_r.mean():.1f}")
+        print(f"  Board sharpness:  L={sharp_l:.1f} R={sharp_r:.1f}")
+        print(f"  ChArUco corners ({CHARUCO_SQUARES_X}x{CHARUCO_SQUARES_Y}): L={n_l} R={n_r}")
 
-    if not (ret_l and ret_r):
-        print("  → No corners found — misalignment, bad exposure, or wrong CHECKERBOARD size")
-        send_status("FRAME BAD")
-        return
+        cv2.imwrite(str(CALIB_DEBUG_DIR / "charuco_left.png"), draw_charuco_debug(img_left, corners_l, ids_l, marker_corners_l, marker_ids_l))
+        cv2.imwrite(str(CALIB_DEBUG_DIR / "charuco_right.png"), draw_charuco_debug(img_right, corners_r, ids_r, marker_corners_r, marker_ids_r))
+        cv2.imwrite(str(CALIB_DEBUG_DIR / "gray_left.png"), gray_l)
+        cv2.imwrite(str(CALIB_DEBUG_DIR / "gray_right.png"), gray_r)
 
-    file_l = CALIB_DIR_LEFT / f"calib_{calib_frame_count:02d}.png"
-    file_r = CALIB_DIR_RIGHT / f"calib_{calib_frame_count:02d}.png"
-    cv2.imwrite(str(file_l), img_left)
-    cv2.imwrite(str(file_r), img_right)
-    calib_frame_count += 1
-    print(f"  Saved ({calib_frame_count}/{MAX_CALIB_FRAMES})")
-    send_status(f"FRAME {calib_frame_count}/{MAX_CALIB_FRAMES}")
+        if ids_l is None or ids_r is None:
+            print("  → No ChArUco corners found in one or both cameras")
+            send_status("FRAME BAD")
+            return
 
-    if calib_frame_count >= MAX_CALIB_FRAMES:
-        finalize_calibration()
+        if sharp_l < args.calib_min_sharpness or sharp_r < args.calib_min_sharpness:
+            print(f"  → Board sharpness below {args.calib_min_sharpness:.1f}")
+            send_status("FRAME BAD")
+            return
+
+        common, idx_l, idx_r = np.intersect1d(ids_l, ids_r, return_indices=True)
+        coverage_x, coverage_y = charuco_common_coverage(common)
+        print(f"  Common corners: {len(common)}  coverage: x={coverage_x:.2f} y={coverage_y:.2f}")
+
+        if len(common) < args.calib_min_corners:
+            print(f"  → Need at least {args.calib_min_corners} common corners")
+            send_status("FRAME BAD")
+            return
+
+        if coverage_x < args.calib_min_coverage_x or coverage_y < args.calib_min_coverage_y:
+            print(f"  → Need board coverage at least x={args.calib_min_coverage_x:.2f} y={args.calib_min_coverage_y:.2f}")
+            send_status("FRAME BAD")
+            return
+
+        objp = CHARUCO_BOARD_POINTS[common].astype(np.float32)
+        pts_l = corners_l[idx_l].astype(np.float32)
+        pts_r = corners_r[idx_r].astype(np.float32)
+
+        calib_objpoints.append(objp)
+        calib_pts_l.append(pts_l)
+        calib_pts_r.append(pts_r)
+
+        file_l = CALIB_DIR_LEFT / f"calib_{calib_frame_count:02d}.png"
+        file_r = CALIB_DIR_RIGHT / f"calib_{calib_frame_count:02d}.png"
+        cv2.imwrite(str(file_l), img_left)
+        cv2.imwrite(str(file_r), img_right)
+        calib_frame_count += 1
+        print(f"  Saved ({calib_frame_count}/{MAX_CALIB_FRAMES})")
+        send_status(f"FRAME {calib_frame_count}/{MAX_CALIB_FRAMES}")
+
+        if calib_frame_count >= MAX_CALIB_FRAMES:
+            finalize_calibration()
+    finally:
+        calib_capturing = False
 
 
 def finalize_calibration():
     global calibration_mode, calib_frame_count
 
-    if calib_frame_count < MIN_CALIB_FRAMES:
+    if calib_frame_count < MIN_CALIB_FRAMES or len(calib_objpoints) < MIN_CALIB_FRAMES or calib_img_size is None:
         print(f"Need at least {MIN_CALIB_FRAMES} frames (have {calib_frame_count}). Exiting without saving.")
         send_status("CALIB_FAIL")
         exit_calibration_mode()
         return
 
-    print(f"\n=== Computing calibration from {calib_frame_count} frames ===")
+    print(f"\n=== Computing ChArUco stereo calibration from {len(calib_objpoints)} frames ===")
     send_status("CALIB_COMPUTING")
 
-    objp = np.zeros((CHECKERBOARD[0] * CHECKERBOARD[1], 3), np.float32)
-    objp[:, :2] = np.mgrid[0:CHECKERBOARD[0], 0:CHECKERBOARD[1]].T.reshape(-1, 2)
-    objp *= SQUARE_SIZE_MM
-
-    objpoints, imgpoints_l, imgpoints_r = [], [], []
-    img_shape = None
-
-    for lf, rf in zip(sorted(CALIB_DIR_LEFT.glob("*.png")), sorted(CALIB_DIR_RIGHT.glob("*.png"))):
-        img_l = cv2.imread(str(lf))
-        img_r = cv2.imread(str(rf))
-        gray_l = cv2.cvtColor(img_l, cv2.COLOR_BGR2GRAY)
-        gray_r = cv2.cvtColor(img_r, cv2.COLOR_BGR2GRAY)
-        ret_l, corners_l = detect_checkerboard(gray_l)
-        ret_r, corners_r = detect_checkerboard(gray_r)
-        if ret_l and ret_r:
-            objpoints.append(objp)
-            imgpoints_l.append(corners_l)
-            imgpoints_r.append(corners_r)
-            img_shape = gray_l.shape[::-1]
-
-    if len(objpoints) < MIN_CALIB_FRAMES:
-        print(f"Only {len(objpoints)} usable frames after re-check. Aborting.")
-        send_status("CALIB_FAIL")
-        exit_calibration_mode()
-        return
-
-    print(f"Calibrating on {len(objpoints)} valid frames (fixing k3=0)...")
-    _, mtx_l, dist_l, _, _ = cv2.calibrateCamera(
-        objpoints, imgpoints_l, img_shape, None, None, flags=cv2.CALIB_FIX_K3
+    print(f"Calibrating on {len(calib_objpoints)} valid frames (fixing k3=0)...")
+    ret_l, mtx_l, dist_l, _, _ = cv2.calibrateCamera(
+        calib_objpoints, calib_pts_l, calib_img_size, None, None, flags=cv2.CALIB_FIX_K3
     )
-    _, mtx_r, dist_r, _, _ = cv2.calibrateCamera(
-        objpoints, imgpoints_r, img_shape, None, None, flags=cv2.CALIB_FIX_K3
+    ret_r, mtx_r, dist_r, _, _ = cv2.calibrateCamera(
+        calib_objpoints, calib_pts_r, calib_img_size, None, None, flags=cv2.CALIB_FIX_K3
     )
     rms, _, _, _, _, R, T, E, F = cv2.stereoCalibrate(
-        objpoints, imgpoints_l, imgpoints_r,
-        mtx_l, dist_l, mtx_r, dist_r, img_shape,
+        calib_objpoints, calib_pts_l, calib_pts_r,
+        mtx_l, dist_l, mtx_r, dist_r, calib_img_size,
         flags=cv2.CALIB_FIX_INTRINSIC
     )
 
+    print(f"Single-camera RMS: L={ret_l:.4f}px R={ret_r:.4f}px")
     print(f"Stereo RMS reprojection error: {rms:.4f} px")
-    print(f"Translation T (mm): {T.ravel()}")
+    print(f"Translation T (mm): {T.ravel()}  baseline={float(np.linalg.norm(T)):.2f} mm")
     y_error = compute_rectified_y_error(
-        imgpoints_l,
-        imgpoints_r,
+        calib_pts_l,
+        calib_pts_r,
         mtx_l,
         dist_l,
         mtx_r,
         dist_r,
-        img_shape,
+        calib_img_size,
         R,
         T,
     )
@@ -1117,12 +1229,17 @@ def finalize_calibration():
         E=E,
         F=F,
         rms=rms,
+        rms_left=ret_l,
+        rms_right=ret_r,
         rectified_y_error_mean=y_error["mean"],
         rectified_y_error_p95=y_error["p95"],
         rectified_y_error_max_frame_mean=y_error["max_frame_mean"],
-        checkerboard=np.array(CHECKERBOARD),
+        calibration_frames=len(calib_objpoints),
+        calibration_type=np.array("charuco"),
+        charuco_squares=np.array([CHARUCO_SQUARES_X, CHARUCO_SQUARES_Y]),
         square_size_mm=np.array(SQUARE_SIZE_MM),
-        image_size=np.array(img_shape),
+        marker_size_mm=np.array(MARKER_SIZE_MM),
+        image_size=np.array(calib_img_size),
     )
     temp_out.replace(CALIB_OUT)
     print(f"Calibration saved to {CALIB_OUT}")
@@ -1132,10 +1249,16 @@ def finalize_calibration():
 
 
 def exit_calibration_mode():
-    global calibration_mode, calib_frame_count
+    global calibration_mode, calib_frame_count, calib_objpoints, calib_pts_l, calib_pts_r, calib_img_size
 
     calibration_mode = False
     calib_frame_count = 0
+    calib_objpoints = []
+    calib_pts_l = []
+    calib_pts_r = []
+    calib_img_size = None
+
+    set_cameras_exposure(args.exposure)
 
     try:
         if args.legacy16:
