@@ -29,8 +29,8 @@ def project_path(value):
 
 
 parser = argparse.ArgumentParser()
-parser.add_argument("--brightness", type=int, default=60, metavar="0-255")
-parser.add_argument("--exposure", type=int, default=550, metavar="US")
+parser.add_argument("--brightness", type=int, default=34, metavar="0-255")
+parser.add_argument("--exposure", type=int, default=150, metavar="US")
 parser.add_argument("--min-mod", type=float, default=1.2,
                     help="Minimum phase modulation threshold for phase reconstruction (default: 1.2)")
 parser.add_argument("--min-contrast", type=float, default=2.0,
