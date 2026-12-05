@@ -21,7 +21,9 @@ DATA_DIR = BASE_DIR / "data"
 OUTPUT_DIR = BASE_DIR / "output"
 
 sys.path.insert(0, str(BASE_DIR / "projector"))
+sys.path.insert(0, str(TOOLS_DIR / "runtime"))
 import projector as proj
+import reconstruct_phase_stereo as phase_recon
 
 
 def project_path(value):
@@ -76,6 +78,14 @@ parser.add_argument("--plane-filter-mm", type=float, default=2.0,
                     help="Keep points within this distance of a robust fitted plane in 3D (0 disables)")
 parser.add_argument("--roughness-out-ply", default="output/pointclouds/latest_roughness.ply",
                     help="Path to write colorized roughness PLY")
+parser.add_argument("--save-captures", action="store_true",
+                    help="Save the 40 raw capture PNGs to disk (off by default for fast field scans)")
+parser.add_argument("--no-save-ply", action="store_true",
+                    help="Skip writing output/pointclouds/latest.ply")
+parser.add_argument("--save-grid", action="store_true",
+                    help="Save output/roughness/latest_grid.npz (off by default unless --save-overlay/--render-preview)")
+parser.add_argument("--save-overlay", action="store_true",
+                    help="Generate colorized latest_roughness.ply overlay in background (off by default for field use)")
 parser.add_argument("--render-preview", action="store_true",
                     help="Render 2D presentation PNG preview image via ply_to_png (disabled by default to allow immediate re-scanning)")
 parser.add_argument("--preview-out", default="output/pointclouds/latest_preview.png",
@@ -475,9 +485,9 @@ def run_command(label, command):
         raise RuntimeError(f"{label} failed with exit code {result.returncode}")
 
 
-def run_roughness_analysis():
+def run_roughness_analysis(points=None):
     try:
-        from svr_roughness import RoughnessConfig, analyze_file, format_report
+        from svr_roughness import RoughnessConfig, analyze_file, analyze_points, format_report
     except ImportError as exc:
         raise RuntimeError(
             "svr-roughness is not installed. Run: "
@@ -485,25 +495,33 @@ def run_roughness_analysis():
         ) from exc
 
     print("\n=== Surface roughness analysis ===")
-    ply_path = project_path(args.recon_out)
-    print(
-        "svr_roughness.analyze_file "
-        f"{ply_path} "
-        f"--grid-mm {args.roughness_grid_mm} "
-        f"--short-cutoff-mm {args.roughness_short_cutoff_mm} "
-        f"--long-cutoff-mm {args.roughness_long_cutoff_mm}"
+    cfg = RoughnessConfig(
+        grid_mm=args.roughness_grid_mm,
+        short_cutoff_mm=args.roughness_short_cutoff_mm,
+        long_cutoff_mm=args.roughness_long_cutoff_mm,
     )
-    result = analyze_file(
-        ply_path,
-        RoughnessConfig(
-            grid_mm=args.roughness_grid_mm,
-            short_cutoff_mm=args.roughness_short_cutoff_mm,
-            long_cutoff_mm=args.roughness_long_cutoff_mm,
-        ),
-    )
+    if points is not None:
+        print(
+            f"svr_roughness.analyze_points ({len(points):,} pts in RAM) "
+            f"--grid-mm {args.roughness_grid_mm} "
+            f"--short-cutoff-mm {args.roughness_short_cutoff_mm} "
+            f"--long-cutoff-mm {args.roughness_long_cutoff_mm}"
+        )
+        result = analyze_points(points, cfg)
+    else:
+        ply_path = project_path(args.recon_out)
+        print(
+            "svr_roughness.analyze_file "
+            f"{ply_path} "
+            f"--grid-mm {args.roughness_grid_mm} "
+            f"--short-cutoff-mm {args.roughness_short_cutoff_mm} "
+            f"--long-cutoff-mm {args.roughness_long_cutoff_mm}"
+        )
+        result = analyze_file(ply_path, cfg)
     print(format_report(result))
 
-    if args.roughness_save_grid:
+    want_grid = bool(args.roughness_save_grid) and (args.save_grid or args.save_overlay or args.render_preview)
+    if want_grid:
         grid_path = project_path(args.roughness_save_grid)
         result.save_grid_npz(grid_path)
         print(f"\nWrote grid data: {grid_path}")
@@ -511,6 +529,7 @@ def run_roughness_analysis():
         metrics_path = project_path(args.roughness_metrics_out)
         result.save_metrics_json(metrics_path)
         print(f"Wrote metrics: {metrics_path}")
+    return result
 
 
 def ensure_projector_scan():
@@ -613,7 +632,7 @@ def setup_camera(cam):
 
 def make_converter():
     converter = pylon.ImageFormatConverter()
-    converter.OutputPixelFormat = pylon.PixelType_BGR8packed
+    converter.OutputPixelFormat = pylon.PixelType_Mono8
     converter.OutputBitAlignment = pylon.OutputBitAlignment_MsbAligned
     return converter
 
@@ -782,75 +801,58 @@ class PostprocessError(RuntimeError):
         self.code = code
 
 
-def format_result_message(metrics_path) -> str | None:
-    try:
-        metrics = json.loads(Path(metrics_path).read_text())
-        sa = float(metrics["sa_um"])
-        sq = float(metrics["sq_um"])
-        svr = float(metrics["svr_um"])
-        noise = float(metrics.get("noise_floor_um", 0.0))
-        raw_svr = float(metrics.get("svr_raw_um", svr))
-        if noise > 0:
-            print(f"Roughness Result: Sa={sa:.1f} um, Sq={sq:.1f} um, Svr={svr:.1f} um (noise floor: {noise:.1f} um, raw Svr: {raw_svr:.1f} um)")
-            return f"ST RESULT SA={sa:.1f} SQ={sq:.1f} SVR={svr:.1f} NF={noise:.1f}"
-        print(f"Roughness Result: Sa={sa:.1f} um, Sq={sq:.1f} um, Svr={svr:.1f} um")
-        return f"ST RESULT SA={sa:.1f} SQ={sq:.1f} SVR={svr:.1f}"
-    except Exception as e:
-        print(f"Could not read roughness result: {e}")
-        return None
+def format_result_from_obj(result) -> str:
+    sa = float(result.sa_um)
+    sq = float(result.sq_um)
+    svr = float(result.svr_um)
+    noise = float(getattr(result, "noise_floor_um", 0.0))
+    raw_svr = float(getattr(result, "svr_raw_um", svr))
+    if noise > 0:
+        print(f"Roughness Result: Sa={sa:.1f} um, Sq={sq:.1f} um, Svr={svr:.1f} um (noise floor: {noise:.1f} um, raw Svr: {raw_svr:.1f} um)")
+        return f"ST RESULT SA={sa:.1f} SQ={sq:.1f} SVR={svr:.1f} NF={noise:.1f}"
+    print(f"Roughness Result: Sa={sa:.1f} um, Sq={sq:.1f} um, Svr={svr:.1f} um")
+    return f"ST RESULT SA={sa:.1f} SQ={sq:.1f} SVR={svr:.1f}"
 
 
-def run_postprocess():
+def run_postprocess(left_frames=None, right_frames=None):
     if args.no_postprocess:
         print("Post-processing disabled (--no-postprocess)")
         set_state(ScannerState.SCAN_READY)
         return
 
-    if args.recon_mode == "phase":
-        recon_cmd = [
-            sys.executable,
-            str(TOOLS_DIR / "runtime" / "reconstruct_phase_stereo.py"),
-            "--caps",
-            str(CAPTURE_ROOT),
-            "--calib",
-            str(project_path(args.calib)),
-            "--out",
-            str(project_path(args.recon_out)),
-            "--period",
-            str(args.phase_period),
-            "--num-phases",
-            str(args.phase_steps),
-            "--gray-bits",
-            str(args.gray_bits),
-            "--min-mod",
-            str(args.min_mod),
-            "--min-contrast",
-            str(args.min_contrast),
-            "--min-disparity",
-            str(args.min_disparity),
-            "--plane-filter-mm",
-            str(args.plane_filter_mm),
-            "--min-component-area",
-            str(args.min_component_area),
-            "--median-filter",
-            str(args.median_filter),
-            "--max-median-diff",
-            str(args.max_median_diff),
-            "--disparity-filter",
-            str(args.disparity_filter),
-            "--disparity-filter-radius",
-            str(args.disparity_filter_radius),
-            "--disparity-filter-sigma-color",
-            str(args.disparity_filter_sigma_color),
-            "--disparity-filter-sigma-space",
-            str(args.disparity_filter_sigma_space),
-            "--disparity-sign",
-            "auto",
-        ]
-        if not args.no_zero_disparity_rectify:
-            recon_cmd.append("--zero-disparity-rectify")
-        if not args.debug_reconstruction:
-            recon_cmd.append("--no-debug")
+    t_post_start = time.monotonic()
+    points = None
+
+    set_state(ScannerState.SCAN_RECON)
+    if args.recon_mode == "phase" and left_frames is not None and right_frames is not None:
+        try:
+            print("\n=== Reconstructing point cloud (in-RAM phase-stereo) ===")
+            out_ply = None if args.no_save_ply else project_path(args.recon_out)
+            points, _ = phase_recon.reconstruct_from_arrays(
+                left_frames,
+                right_frames,
+                calib_path=project_path(args.calib),
+                out_path=out_ply,
+                num_phases=args.phase_steps,
+                gray_bits=args.gray_bits,
+                min_mod=args.min_mod,
+                min_contrast=args.min_contrast,
+                min_disparity=args.min_disparity,
+                max_disparity=args.max_disparity,
+                disparity_sign="auto",
+                median_filter=args.median_filter,
+                max_median_diff=args.max_median_diff,
+                min_component_area=args.min_component_area,
+                plane_filter_mm=args.plane_filter_mm,
+                zero_disparity_rectify=(not args.no_zero_disparity_rectify),
+                disparity_filter=args.disparity_filter,
+                disparity_filter_radius=args.disparity_filter_radius,
+                disparity_filter_sigma_color=args.disparity_filter_sigma_color,
+                disparity_filter_sigma_space=args.disparity_filter_sigma_space,
+                no_debug=(not args.debug_reconstruction),
+            )
+        except Exception as e:
+            raise PostprocessError("NO_SURFACE", f"Reconstruction failed: {e}") from e
     else:
         recon_cmd = [
             sys.executable,
@@ -886,27 +888,26 @@ def run_postprocess():
             recon_cmd.append("--zero-disparity-rectify")
         if not args.debug_reconstruction:
             recon_cmd.extend(["--no-debug", "--no-bit-debug"])
+        try:
+            run_command("Reconstructing point cloud", recon_cmd)
+        except Exception as e:
+            raise PostprocessError("NO_SURFACE", f"Reconstruction failed: {e}") from e
 
-    set_state(ScannerState.SCAN_RECON)
-    try:
-        run_command("Reconstructing point cloud", recon_cmd)
-    except Exception as e:
-        raise PostprocessError("NO_SURFACE", f"Reconstruction failed: {e}") from e
+    t_recon_end = time.monotonic()
 
     set_state(ScannerState.SCAN_ANALYZE)
     try:
-        run_roughness_analysis()
+        result = run_roughness_analysis(points=points)
     except Exception as e:
         raise PostprocessError("ROUGHNESS_ERR", f"Roughness analysis failed: {e}") from e
 
-    result_msg = format_result_message(project_path(args.roughness_metrics_out)) if args.roughness_metrics_out else None
-    if result_msg:
-        set_state(ScannerState.SCAN_RESULT, result_msg)
-    else:
-        set_state(ScannerState.SCAN_READY)
+    result_msg = format_result_from_obj(result)
+    set_state(ScannerState.SCAN_RESULT, result_msg)
+    t_total = time.monotonic() - t_post_start
+    print(f"Post-capture pipeline finished in {t_total:.2f}s (recon={t_recon_end - t_post_start:.2f}s, roughness={time.monotonic() - t_recon_end:.2f}s)")
 
-    # Run presentation overlay asynchronously so the scanner is immediately ready for the next scan
-    launch_background_overlay()
+    if args.save_overlay or args.render_preview:
+        launch_background_overlay()
 
     if args.verify:
         try:
@@ -944,7 +945,7 @@ def detect_charuco(gray):
 
 
 def draw_charuco_debug(image, charuco_corners, charuco_ids, marker_corners, marker_ids):
-    out = image.copy()
+    out = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR) if image.ndim == 2 else image.copy()
     if marker_ids is not None and len(marker_ids):
         cv2.aruco.drawDetectedMarkers(out, marker_corners, marker_ids)
     if charuco_corners is not None and charuco_ids is not None and len(charuco_ids):
@@ -1092,15 +1093,18 @@ def run_scan():
 
         print(f"\n=== Starting scan {scan_count} ===")
 
-        clear_directory(CAPTURE_DIR_LEFT)
-        clear_directory(CAPTURE_DIR_RIGHT)
+        need_disk_captures = args.save_captures or args.no_postprocess or (args.recon_mode != "phase")
+        if need_disk_captures:
+            clear_directory(CAPTURE_DIR_LEFT)
+            clear_directory(CAPTURE_DIR_RIGHT)
 
         flush_stale_frames(camera_left, "LEFT")
         flush_stale_frames(camera_right, "RIGHT")
 
         saved_count = 0
         consecutive_failures = 0
-        buffered_pairs = []
+        frames_left_by_idx = {}
+        frames_right_by_idx = {}
         accum_left = {}
         accum_right = {}
         accum_count = {}
@@ -1162,11 +1166,12 @@ def run_scan():
                 if grab_left.GrabSucceeded() and grab_right.GrabSucceeded():
                     consecutive_failures = 0
                     if save_idx is not None:
-                        img_left = converter_left.Convert(grab_left).GetArray()
-                        img_right = converter_right.Convert(grab_right).GetArray()
+                        img_left = converter_left.Convert(grab_left).GetArray().copy()
+                        img_right = converter_right.Convert(grab_right).GetArray().copy()
 
                         if args.burst_count == 1:
-                            buffered_pairs.append((save_idx, img_left, img_right))
+                            frames_left_by_idx[save_idx] = img_left
+                            frames_right_by_idx[save_idx] = img_right
                         else:
                             if save_idx not in accum_left:
                                 accum_left[save_idx] = img_left.astype(np.uint16)
@@ -1202,27 +1207,28 @@ def run_scan():
         print(f"\nOptical capture burst completed in {t_burst_end - t_burst_start:.2f}s ({saved_count}/{EXPECTED_CAPTURE_COUNT} frames in RAM{burst_info})")
 
         if args.burst_count > 1 and accum_left:
-            print(f"Averaging {len(accum_left)} image pairs across {args.burst_count} bursts and flushing to disk...")
-            t_flush_start = time.time()
             for s_idx in sorted(accum_left.keys()):
                 cnt = accum_count[s_idx]
-                avg_l = np.clip(np.round(accum_left[s_idx] / cnt), 0, 255).astype(np.uint8)
-                avg_r = np.clip(np.round(accum_right[s_idx] / cnt), 0, 255).astype(np.uint8)
-                cv2.imwrite(str(CAPTURE_DIR_LEFT / f"left_{s_idx:02d}.png"), avg_l)
-                cv2.imwrite(str(CAPTURE_DIR_RIGHT / f"right_{s_idx:02d}.png"), avg_r)
-            print(f"Disk write completed in {time.time() - t_flush_start:.2f}s")
-        elif buffered_pairs:
-            print(f"Flushing {len(buffered_pairs)} image pairs to disk...")
+                frames_left_by_idx[s_idx] = np.clip(np.round(accum_left[s_idx] / cnt), 0, 255).astype(np.uint8)
+                frames_right_by_idx[s_idx] = np.clip(np.round(accum_right[s_idx] / cnt), 0, 255).astype(np.uint8)
+
+        ordered_indices = sorted(frames_left_by_idx.keys())
+        left_frames = [frames_left_by_idx[i] for i in ordered_indices]
+        right_frames = [frames_right_by_idx[i] for i in ordered_indices]
+
+        if need_disk_captures and ordered_indices:
+            print(f"Writing {len(ordered_indices)} Mono8 image pairs to disk...")
             t_flush_start = time.time()
-            for s_idx, i_left, i_right in buffered_pairs:
-                cv2.imwrite(str(CAPTURE_DIR_LEFT / f"left_{s_idx:02d}.png"), i_left)
-                cv2.imwrite(str(CAPTURE_DIR_RIGHT / f"right_{s_idx:02d}.png"), i_right)
+            png_params = [cv2.IMWRITE_PNG_COMPRESSION, 1]
+            for s_idx in ordered_indices:
+                cv2.imwrite(str(CAPTURE_DIR_LEFT / f"left_{s_idx:02d}.png"), frames_left_by_idx[s_idx], png_params)
+                cv2.imwrite(str(CAPTURE_DIR_RIGHT / f"right_{s_idx:02d}.png"), frames_right_by_idx[s_idx], png_params)
             print(f"Disk write completed in {time.time() - t_flush_start:.2f}s")
 
-        print(f"\nScan complete: {saved_count}/{EXPECTED_CAPTURE_COUNT} saved ({PROJECTOR_SLOT_COUNT} projector slots)")
+        print(f"\nScan complete: {saved_count}/{EXPECTED_CAPTURE_COUNT} frames ready ({PROJECTOR_SLOT_COUNT} projector slots)")
         if saved_count == EXPECTED_CAPTURE_COUNT:
             try:
-                run_postprocess()
+                run_postprocess(left_frames=left_frames, right_frames=right_frames)
             except PostprocessError as e:
                 print(f"Post-processing failed ({e.code}): {e}")
                 set_state(ScannerState.SCAN_ERR, f"ST SCAN_ERR {e.code}")
@@ -1303,13 +1309,17 @@ def capture_calibration_frame():
         set_state(ScannerState.CALIB_READY, f"ST CALIB_BAD {calib_frame_count}/{MAX_CALIB_FRAMES} GRAB_ERR")
         return
 
-    img_left = converter_left.Convert(grab_left).GetArray()
-    img_right = converter_right.Convert(grab_right).GetArray()
+    gray_l = converter_left.Convert(grab_left).GetArray().copy()
+    gray_r = converter_right.Convert(grab_right).GetArray().copy()
     grab_left.Release()
     grab_right.Release()
 
-    gray_l = cv2.cvtColor(img_left, cv2.COLOR_BGR2GRAY)
-    gray_r = cv2.cvtColor(img_right, cv2.COLOR_BGR2GRAY)
+    if gray_l.ndim == 3:
+        gray_l = cv2.cvtColor(gray_l, cv2.COLOR_BGR2GRAY)
+    if gray_r.ndim == 3:
+        gray_r = cv2.cvtColor(gray_r, cv2.COLOR_BGR2GRAY)
+    img_left = gray_l
+    img_right = gray_r
     if calib_img_size is None:
         calib_img_size = gray_l.shape[::-1]
 
