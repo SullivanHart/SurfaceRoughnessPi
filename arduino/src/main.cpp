@@ -5,57 +5,125 @@
 // -------------------------------
 // Configuration
 // -------------------------------
-#define BUTTON_PIN          4
-#define CALIB_SWITCH_PIN    15
-#define DEBOUNCE_MS         50
-// #define HOLD_CALIB_MS       5000   // hold duration to send CALIBRATE
-#define SERIAL_BAUD         115200
-#define MIN_CALIB_FRAMES    10     // must match scan.py
-#define SCAN_TIMEOUT_MS     180000 // scan + reconstruction + roughness can take a while
-#define CAPTURE_TIMEOUT_MS  3000   // if no FRAME response within 3s, show error (Pi uses 1s camera timeout)
+#define BUTTON_PIN            4
+#define CALIB_SWITCH_PIN      15
+#define DEBOUNCE_MS           50
+#define SERIAL_BAUD           115200
+#define HEARTBEAT_TIMEOUT_MS  7000   // Pi sends HB every 2s; lock out UI if quiet >7s
+#define ACK_TIMEOUT_MS        3000   // Safety release if a BTN message is ever dropped
+#define FLASH_DURATION_MS     1000   // Duration of "Busy - Wait..." locked-input cue
 
 LiquidCrystal_I2C lcd(0x27, 16, 2);
 
 // -------------------------------
-// State
+// Deterministic UI State
 // -------------------------------
-bool          lastButtonState  = HIGH;
-bool          buttonPressed    = false;
-// bool          holdTriggered    = false;
-unsigned long lastDebounceTime = 0;
-// unsigned long pressStartTime   = 0;
-// unsigned long lastHoldUpdateMs = 0;
+enum UiState {
+  UI_WAIT_PI,
+  UI_BUSY,
+  UI_NO_CALIB,
+  UI_READY,
+  UI_CALIB_WAIT_OFF
+};
 
-bool          lastSwitchState    = HIGH;  // HIGH = open = OFF (INPUT_PULLUP)
-bool          switchState        = HIGH;
-unsigned long lastSwitchDebounce = 0;
+UiState       uiState         = UI_WAIT_PI;
+bool          piConnected     = false;
+unsigned long lastPiMsgMs     = 0;
 
-bool calibModeActive = false;
-int  calibFrameCount = 0;
+bool          waitingAck      = false;
+unsigned long ackSentMs       = 0;
 
-// Response tracking — reset to idle if Pi goes quiet
-bool          waitingForScan    = false;
-unsigned long scanSentTime      = 0;
-bool          waitingForCapture = false;
-unsigned long captureSentTime   = 0;
-bool          resultDisplayed   = false;
+// Button debounce (pin 4, INPUT_PULLUP: LOW = pressed)
+bool          lastBtnReading  = HIGH;
+bool          btnStableState  = HIGH;
+bool          btnArmed        = false;
+unsigned long lastBtnChangeMs = 0;
+
+// Calibration toggle switch debounce (pin 15, INPUT_PULLUP: LOW = ON)
+bool          lastSwReading   = HIGH;
+bool          swStableState   = HIGH;
+unsigned long lastSwChangeMs  = 0;
+
+// LCD shadow buffer (prevents flicker & allows 1s locked-press flashes)
+char          baseLine0[17]   = "                ";
+char          baseLine1[17]   = "                ";
+char          shownLine0[17]  = "";
+char          shownLine1[17]  = "";
+bool          flashActive     = false;
+unsigned long flashUntilMs    = 0;
+char          flashLine1[17]  = "                ";
+
+// Non-blocking UART RX buffer
+char          rxBuf[128];
+size_t        rxLen           = 0;
 
 // -------------------------------
-// LCD helpers
+// Helpers
 // -------------------------------
-void lcdPrint(const char* line0, const char* line1) {
-  lcd.clear();
-  lcd.setCursor(0, 0);
-  lcd.print(line0);
-  lcd.setCursor(0, 1);
-  lcd.print(line1);
+static inline int switchLevel() {
+  return (swStableState == LOW) ? 1 : 0;
 }
 
-void showIdle() {
-  lcdPrint("  3D Scanner    ", "Ready to Scan   ");
+static inline bool triggerAllowed() {
+  return piConnected && (uiState == UI_READY) && !waitingAck;
 }
 
-String valueAfterKey(const String& msg, const char* key) {
+static void renderLcd(const char* l0, const char* l1) {
+  char pad0[17];
+  char pad1[17];
+  snprintf(pad0, sizeof(pad0), "%-16.16s", l0);
+  snprintf(pad1, sizeof(pad1), "%-16.16s", l1);
+
+  if (strncmp(pad0, shownLine0, 16) != 0) {
+    lcd.setCursor(0, 0);
+    lcd.print(pad0);
+    memcpy(shownLine0, pad0, 17);
+  }
+  if (strncmp(pad1, shownLine1, 16) != 0) {
+    lcd.setCursor(0, 1);
+    lcd.print(pad1);
+    memcpy(shownLine1, pad1, 17);
+  }
+}
+
+static void setBaseScreen(const char* l0, const char* l1) {
+  snprintf(baseLine0, sizeof(baseLine0), "%-16.16s", l0);
+  snprintf(baseLine1, sizeof(baseLine1), "%-16.16s", l1);
+  flashActive = false;
+  renderLcd(baseLine0, baseLine1);
+}
+
+static void flashLockedHint(unsigned long now) {
+  const char* hint = "Busy - Wait...  ";
+  if (uiState == UI_WAIT_PI) {
+    hint = "Not Ready Yet!  ";
+  } else if (uiState == UI_NO_CALIB) {
+    hint = "Flip Calib SW ON";
+  } else if (uiState == UI_CALIB_WAIT_OFF) {
+    hint = "Flip SW OFF!    ";
+  }
+  snprintf(flashLine1, sizeof(flashLine1), "%-16.16s", hint);
+  flashActive  = true;
+  flashUntilMs = now + FLASH_DURATION_MS;
+  renderLcd(baseLine0, flashLine1);
+}
+
+static void sendHello() {
+  Serial.print("HELLO SW=");
+  Serial.println(switchLevel());
+}
+
+static void sendPong() {
+  Serial.print("PONG SW=");
+  Serial.println(switchLevel());
+}
+
+static void sendSwitch() {
+  Serial.print("SW ");
+  Serial.println(switchLevel());
+}
+
+static String valueAfterKey(const String& msg, const char* key) {
   int start = msg.indexOf(key);
   if (start < 0) return "";
   start += strlen(key);
@@ -64,7 +132,33 @@ String valueAfterKey(const String& msg, const char* key) {
   return msg.substring(start, end);
 }
 
-void showResult(const String& msg) {
+static const char* calibOutcomeTitle(const String& code) {
+  if (code == "SAVED")    return "Calib Saved!    ";
+  if (code == "REJECTED") return "Calib Rejected  ";
+  if (code == "TOO_FEW")  return "Too Few Frames  ";
+  return "Calib Failed!   ";
+}
+
+static const char* calibBadHint(const String& reason) {
+  if (reason == "NO_BOARD")    return "Board Not Found ";
+  if (reason == "BLURRY")      return "Too Blurry!Hold ";
+  if (reason == "FEW_CORNERS") return "Show More Board ";
+  if (reason == "LOW_COV")     return "Move Closer/Tilt";
+  if (reason == "TIMEOUT")     return "Cam Timeout!    ";
+  if (reason == "GRAB_ERR")    return "Grab Err! Retry ";
+  return "Adjust & Retry  ";
+}
+
+static const char* scanErrTitle(const String& code) {
+  if (code == "NO_SURFACE")    return "No Surface Found";
+  if (code == "INCOMPLETE")    return "Scan Incomplete ";
+  if (code == "CAM_ERR")       return "Camera Error!   ";
+  if (code == "PROJ_ERR")      return "Projector Error ";
+  if (code == "ROUGHNESS_ERR") return "Analysis Failed ";
+  return "Scan Failed!    ";
+}
+
+static void showResult(const String& msg) {
   String sa    = valueAfterKey(msg, "SA=");
   String sq    = valueAfterKey(msg, "SQ=");
   String svr   = valueAfterKey(msg, "SVR=");
@@ -73,16 +167,178 @@ void showResult(const String& msg) {
     noise = valueAfterKey(msg, "NOISE=");
   }
 
-  char line0[17];
-  char line1[17];
-  snprintf(line0, sizeof(line0), "Sa%s Sq%s", sa.c_str(), sq.c_str());
+  char l0[17];
+  char l1[17];
+  snprintf(l0, sizeof(l0), "Sa%s Sq%s", sa.c_str(), sq.c_str());
   if (noise.length() > 0 && noise != "0.0") {
-    snprintf(line1, sizeof(line1), "Svr%s NF%s", svr.c_str(), noise.c_str());
+    snprintf(l1, sizeof(l1), "Svr%s NF%s", svr.c_str(), noise.c_str());
   } else {
-    snprintf(line1, sizeof(line1), "Svr%s um", svr.c_str());
+    snprintf(l1, sizeof(l1), "Svr%s um", svr.c_str());
   }
-  lcdPrint(line0, line1);
-  resultDisplayed = true;
+  uiState = UI_READY;
+  setBaseScreen(l0, l1);
+}
+
+// -------------------------------
+// Authoritative Pi Message Handler
+// -------------------------------
+static void handlePiMessage(const String& raw, unsigned long now) {
+  String msg = raw;
+  msg.trim();
+  if (msg.length() == 0) return;
+
+  piConnected = true;
+  lastPiMsgMs = now;
+
+  if (msg == "PING") {
+    sendHello();
+    return;
+  }
+
+  if (msg == "HB") {
+    sendPong();
+    return;
+  }
+
+  if (!msg.startsWith("ST ")) {
+    return;
+  }
+
+  // Every authoritative ST message clears any pending trigger ack
+  waitingAck = false;
+  btnArmed   = false;
+
+  String body = msg.substring(3);
+
+  if (body == "BOOT_INIT") {
+    uiState = UI_BUSY;
+    setBaseScreen("Initializing HW ", "Please wait...  ");
+
+  } else if (body == "WAIT_CAM") {
+    uiState = UI_BUSY;
+    setBaseScreen("Cameras Missing ", "Check USB Cables");
+
+  } else if (body == "WAIT_PROJ") {
+    uiState = UI_BUSY;
+    setBaseScreen("Projector Off   ", "Check DLP Power ");
+
+  } else if (body == "NO_CALIB") {
+    uiState = UI_NO_CALIB;
+    setBaseScreen("No Calibration  ", "Flip Calib SW ON");
+
+  } else if (body == "SCAN_READY") {
+    uiState = UI_READY;
+    setBaseScreen("Ready to Scan   ", "Press to Trigger");
+
+  } else if (body == "SCAN_SETTLE") {
+    uiState = UI_BUSY;
+    setBaseScreen("Hold Still...   ", "Starting Scan   ");
+
+  } else if (body.startsWith("SCAN_CAP ")) {
+    uiState = UI_BUSY;
+    String prog = body.substring(9);
+    char l0[17];
+    snprintf(l0, sizeof(l0), "Scanning %s", prog.c_str());
+    setBaseScreen(l0, "Hold Still!     ");
+
+  } else if (body == "SCAN_RECON") {
+    uiState = UI_BUSY;
+    setBaseScreen("Reconstructing  ", "Please wait...  ");
+
+  } else if (body == "SCAN_ANALYZE") {
+    uiState = UI_BUSY;
+    setBaseScreen("Analyzing Svr   ", "Please wait...  ");
+
+  } else if (body.startsWith("RESULT ")) {
+    showResult(body);
+
+  } else if (body.startsWith("SCAN_ERR ")) {
+    uiState = UI_READY;
+    String code = body.substring(9);
+    setBaseScreen(scanErrTitle(code), "Press to Retry  ");
+
+  } else if (body == "CALIB_INIT") {
+    uiState = UI_BUSY;
+    setBaseScreen("Entering Calib  ", "Please wait...  ");
+
+  } else if (body.startsWith("CALIB_READY ")) {
+    // Format: CALIB_READY <n>/<max> <min>
+    uiState = UI_READY;
+    String rest  = body.substring(12);
+    int sp       = rest.indexOf(' ');
+    String frac  = (sp > 0) ? rest.substring(0, sp) : rest;
+    int minReq   = (sp > 0) ? rest.substring(sp + 1).toInt() : 10;
+    int slash    = frac.indexOf('/');
+    int cur      = (slash > 0) ? frac.substring(0, slash).toInt() : 0;
+    int maxF     = (slash > 0) ? frac.substring(slash + 1).toInt() : 20;
+
+    char l0[17];
+    if (cur == 0) {
+      snprintf(l0, sizeof(l0), "Calib %2d/%-2d     ", cur, maxF);
+      setBaseScreen(l0, "Aim Board+Press ");
+    } else if (cur < minReq) {
+      snprintf(l0, sizeof(l0), "Calib %2d/%-2d  OK ", cur, maxF);
+      setBaseScreen(l0, "Tilt & Press    ");
+    } else {
+      snprintf(l0, sizeof(l0), "Calib %2d/%-2d  OK ", cur, maxF);
+      setBaseScreen(l0, "Press / SW=Save ");
+    }
+
+  } else if (body.startsWith("CALIB_CAP ")) {
+    uiState = UI_BUSY;
+    String frac = body.substring(10);
+    char l0[17];
+    snprintf(l0, sizeof(l0), "Capturing %s", frac.c_str());
+    setBaseScreen(l0, "Hold Board Still");
+
+  } else if (body.startsWith("CALIB_BAD ")) {
+    // Format: CALIB_BAD <n>/<max> <REASON>
+    uiState = UI_READY;
+    String rest   = body.substring(10);
+    int sp        = rest.indexOf(' ');
+    String frac   = (sp > 0) ? rest.substring(0, sp) : rest;
+    String reason = (sp > 0) ? rest.substring(sp + 1) : "";
+    char l0[17];
+    snprintf(l0, sizeof(l0), "Calib %s BAD", frac.c_str());
+    setBaseScreen(l0, calibBadHint(reason));
+
+  } else if (body == "CALIB_COMPUTE") {
+    uiState = UI_BUSY;
+    setBaseScreen("Computing Calib ", "Please wait...  ");
+
+  } else if (body.startsWith("CALIB_WAIT_OFF ")) {
+    uiState = UI_CALIB_WAIT_OFF;
+    String status = body.substring(15);
+    setBaseScreen(calibOutcomeTitle(status), "Flip SW OFF->Scn");
+
+  } else if (body.startsWith("CALIB_DONE_MSG ")) {
+    uiState = UI_BUSY;
+    String status = body.substring(15);
+    setBaseScreen(calibOutcomeTitle(status), "Returning->Scan ");
+
+  } else if (body == "RESTARTING") {
+    uiState = UI_BUSY;
+    setBaseScreen("Restarting Pi   ", "Please wait...  ");
+  }
+}
+
+static void pollSerial(unsigned long now) {
+  while (Serial.available() > 0) {
+    char c = (char)Serial.read();
+    if (c == '\r') continue;
+    if (c == '\n') {
+      rxBuf[rxLen] = '\0';
+      if (rxLen > 0) {
+        handlePiMessage(String(rxBuf), now);
+      }
+      rxLen = 0;
+    } else if (rxLen < sizeof(rxBuf) - 1) {
+      rxBuf[rxLen++] = c;
+    } else {
+      // Overflow guard: discard overly long line
+      rxLen = 0;
+    }
+  }
 }
 
 // -------------------------------
@@ -91,227 +347,92 @@ void showResult(const String& msg) {
 void setup() {
   pinMode(BUTTON_PIN, INPUT_PULLUP);
   pinMode(CALIB_SWITCH_PIN, INPUT_PULLUP);
-  // Read initial switch state so boot position doesn't send a spurious CALIBRATE
-  switchState     = digitalRead(CALIB_SWITCH_PIN);
-  lastSwitchState = switchState;
+
+  swStableState  = digitalRead(CALIB_SWITCH_PIN);
+  lastSwReading  = swStableState;
+  btnStableState = digitalRead(BUTTON_PIN);
+  lastBtnReading = btnStableState;
+
   Serial.begin(SERIAL_BAUD);
   lcd.init();
   lcd.backlight();
-  showIdle();
+  lcd.clear();
+
+  uiState = UI_WAIT_PI;
+  setBaseScreen("Starting System ", "Please wait...  ");
+
+  // Announce initial switch level immediately in case Pi is already listening
+  sendHello();
 }
 
 // -------------------------------
-// Loop
+// Main Loop (100% non-blocking)
 // -------------------------------
 void loop() {
   unsigned long now = millis();
 
-  // ----- Calib switch (pin 15) -----
-  bool switchReading = digitalRead(CALIB_SWITCH_PIN);
-  if (switchReading != lastSwitchState) {
-    lastSwitchDebounce = now;
+  // 1. Poll Pi serial messages (non-blocking)
+  pollSerial(now);
+
+  // 2. Pi heartbeat watchdog — lock UI if Pi disappears
+  if (piConnected && (now - lastPiMsgMs > HEARTBEAT_TIMEOUT_MS)) {
+    piConnected = false;
+    waitingAck  = false;
+    btnArmed    = false;
+    uiState     = UI_WAIT_PI;
+    setBaseScreen("Pi Offline      ", "Waiting for Pi..");
   }
-  if (now - lastSwitchDebounce > DEBOUNCE_MS && switchReading != switchState) {
-    switchState = switchReading;
-    if (switchState == LOW) {   // switch turned ON → enter calibration mode
-      Serial.println("CALIB_ON");
-      lcdPrint("Calibration mode", "Please wait...  ");
-    } else {                    // switch turned OFF → exit calibration mode
-      Serial.println("CALIB_OFF");
-      lcdPrint("Finalizing...   ", "Please wait...  ");
+
+  // 3. Safety release if a BTN ack was ever lost
+  if (waitingAck && (now - ackSentMs > ACK_TIMEOUT_MS)) {
+    waitingAck = false;
+  }
+
+  // 4. Restore base line 1 after locked-input flash expires
+  if (flashActive && (long)(now - flashUntilMs) >= 0) {
+    flashActive = false;
+    renderLcd(baseLine0, baseLine1);
+  }
+
+  // 5. Calibration toggle switch (level-driven, debounced)
+  bool swReading = digitalRead(CALIB_SWITCH_PIN);
+  if (swReading != lastSwReading) {
+    lastSwChangeMs = now;
+    lastSwReading  = swReading;
+  }
+  if ((now - lastSwChangeMs >= DEBOUNCE_MS) && (swReading != swStableState)) {
+    swStableState = swReading;
+    if (piConnected) {
+      sendSwitch();
     }
   }
-  lastSwitchState = switchReading;
 
-  // ----- Button debounce (pin 4) -----
-  bool reading = digitalRead(BUTTON_PIN);
-  if (reading != lastButtonState) {
-    lastDebounceTime = now;
+  // 6. Trigger button (strictly gated by Pi authoritative state)
+  bool btnReading = digitalRead(BUTTON_PIN);
+  if (btnReading != lastBtnReading) {
+    lastBtnChangeMs = now;
+    lastBtnReading  = btnReading;
   }
-
-  if (now - lastDebounceTime > DEBOUNCE_MS) {
-
-    if (reading == LOW && !buttonPressed) {
-      // Press start
-      buttonPressed    = true;
-      // holdTriggered    = false;
-      // pressStartTime   = now;
-      // lastHoldUpdateMs = now;
-
-      if (switchState == LOW || calibModeActive) {
-        lcdPrint("Capture frame   ", "Release=Capture ");
+  if ((now - lastBtnChangeMs >= DEBOUNCE_MS) && (btnReading != btnStableState)) {
+    btnStableState = btnReading;
+    if (btnStableState == LOW) {
+      // Press edge
+      if (triggerAllowed()) {
+        btnArmed = true;
       } else {
-        lcdPrint("Button held...  ", "Release=Scan    ");
+        btnArmed = false;
+        flashLockedHint(now);
       }
-
-    } else if (reading == HIGH && buttonPressed) {
-      // Release
-      buttonPressed = false;
-
-      // if (!holdTriggered) {
-        if (switchState == LOW || calibModeActive) {
-          Serial.println("CALIB_TRIGGER");
-          lcdPrint("Capturing...    ", "                ");
-          waitingForCapture = true;
-          captureSentTime   = now;
-        } else {
-          Serial.println("TRIGGER");
-          lcdPrint("Scanning...     ", "Hold still...   ");
-          waitingForScan  = true;
-          scanSentTime    = now;
-          resultDisplayed = false;
-        }
-      // }
+    } else {
+      // Release edge
+      if (btnArmed && triggerAllowed()) {
+        btnArmed   = false;
+        waitingAck = true;
+        ackSentMs  = now;
+        Serial.println("BTN");
+      } else {
+        btnArmed = false;
+      }
     }
-  }
-
-  lastButtonState = reading;
-
-  // ----- Live hold countdown (updates line 1 only, no full clear) -----
-  // if (buttonPressed && !holdTriggered) {
-  //   unsigned long heldMs = now - pressStartTime;
-  //
-  //   if (heldMs >= HOLD_CALIB_MS) {
-  //     Serial.println("CALIBRATE");
-  //     holdTriggered = true;
-  //     if (calibModeActive) {
-  //       lcdPrint("Discarding...   ", "Please wait...  ");
-  //     } else {
-  //       lcdPrint("Calibration mode", "Please wait...  ");
-  //     }
-  //   } else if (now - lastHoldUpdateMs >= 200) {
-  //     lastHoldUpdateMs = now;
-  //     unsigned int remaining = (unsigned int)((HOLD_CALIB_MS - heldMs) / 1000) + 1;
-  //     char buf[17];
-  //     snprintf(buf, 17, "Hold: %2us left  ", remaining);
-  //     lcd.setCursor(0, 1);
-  //     lcd.print(buf);
-  //   }
-  // }
-
-  // ----- Timeouts (Pi unresponsive or script not running) -----
-  if (waitingForScan && now - scanSentTime > SCAN_TIMEOUT_MS) {
-    waitingForScan = false;
-    lcdPrint("Scan timed out  ", "Is Pi running?  ");
-  }
-
-  if (waitingForCapture && now - captureSentTime > CAPTURE_TIMEOUT_MS) {
-    waitingForCapture = false;
-    char buf[17];
-    snprintf(buf, 17, "Frame %2d/20     ", calibFrameCount);
-    lcdPrint(buf, "Pi not responding");
-  }
-
-  // ----- Messages from Pi -----
-  if (!Serial.available()) return;
-
-  String msg = Serial.readStringUntil('\n');
-  msg.trim();
-  if (msg.length() == 0) return;
-
-  if (msg == "SYSTEM_BOOT") {
-    waitingForScan = false;
-    waitingForCapture = false;
-    lcdPrint("Starting Pi...  ", "Please wait...  ");
-
-  } else if (msg == "WAIT_CAMERAS") {
-    waitingForScan = false;
-    waitingForCapture = false;
-    lcdPrint("No Cameras Found", "Check USB cable ");
-
-  } else if (msg == "WAIT_PROJECTOR") {
-    waitingForScan = false;
-    waitingForCapture = false;
-    lcdPrint("Projector Off   ", "Check DLP power ");
-
-  } else if (msg == "CAMERA_ERR") {
-    waitingForScan = false;
-    waitingForCapture = false;
-    lcdPrint("Camera Error!   ", "Reconnecting... ");
-
-  } else if (msg == "SYSTEM_RESTART") {
-    waitingForScan = false;
-    waitingForCapture = false;
-    calibModeActive = false;
-    lcdPrint("Restarting Pi   ", "Please wait...  ");
-
-  } else if (msg == "SCANNING") {
-    scanSentTime = now;
-    resultDisplayed = false;
-    lcdPrint("Scanning...     ", "Hold still...   ");
-
-  } else if (msg == "RECONSTRUCTING") {
-    scanSentTime = now;
-    lcdPrint("Reconstructing  ", "Please wait...  ");
-
-  } else if (msg == "ROUGHNESS") {
-    scanSentTime = now;
-    lcdPrint("Analyzing       ", "roughness...    ");
-
-  } else if (msg.startsWith("RESULT ")) {
-    waitingForScan = false;
-    showResult(msg);
-
-  } else if (msg == "ANALYSIS_FAIL") {
-    waitingForScan = false;
-    lcdPrint("Analysis failed ", "Check Pi log    ");
-
-  } else if (msg == "SCAN_INCOMPLETE") {
-    waitingForScan = false;
-    lcdPrint("Scan incomplete ", "Try again       ");
-
-  } else if (msg == "SCAN_DONE") {
-    waitingForScan = false;
-    if (!resultDisplayed) {
-      showIdle();
-    }
-
-  } else if (msg == "CALIB_MODE") {
-    waitingForScan   = false;
-    calibModeActive  = true;
-    calibFrameCount  = 0;
-    lcdPrint("Calibration mode", "Aim at checker  ");
-
-  } else if (msg.startsWith("FRAME ") && msg.indexOf('/') > 0) {
-    waitingForCapture = false;
-    int spaceIdx      = msg.indexOf(' ');
-    int slashIdx      = msg.indexOf('/');
-    calibFrameCount   = msg.substring(spaceIdx + 1, slashIdx).toInt();
-    char line0[17];
-    snprintf(line0, 17, "Frame %2d/20  OK ", calibFrameCount);
-    const char* hint  = calibFrameCount >= MIN_CALIB_FRAMES
-                        ? "Flip off=Save   "
-                        : "Keep capturing  ";
-    lcdPrint(line0, hint);
-
-  } else if (msg == "FRAME ERR") {
-    waitingForCapture = false;
-    char line0[17];
-    snprintf(line0, 17, "Frame %2d/20     ", calibFrameCount);
-    lcdPrint(line0, "Capture failed  ");
-
-  } else if (msg == "FRAME BAD") {
-    waitingForCapture = false;
-    char line0[17];
-    snprintf(line0, 17, "Frame %2d/20     ", calibFrameCount);
-    lcdPrint(line0, "No corners found");
-
-  } else if (msg == "CALIB_COMPUTING") {
-    lcdPrint("Computing...    ", "Please wait...  ");
-
-  } else if (msg == "CALIB_DONE") {
-    lcdPrint("Calib saved!    ", "Returning...    ");
-
-  } else if (msg == "CALIB_FAIL") {
-    lcdPrint("Calib failed    ", "Too few frames  ");
-
-  } else if (msg == "CALIB_REJECTED") {
-    lcdPrint("Calib rejected  ", "Old one kept    ");
-
-  } else if (msg == "SCAN_MODE") {
-    waitingForCapture = false;
-    calibModeActive   = false;
-    calibFrameCount   = 0;
-    showIdle();
   }
 }

@@ -24,15 +24,17 @@ BRIGHTNESS_MIN = 20
 # The running projector_ctl daemon (holds USB open for the lifetime of
 # the Python process).  None if not yet started.
 _proc = None
-_mode = None   # "scan" | "calibrate" | None
-_leds = None   # LED bitmask active in calibration (1=R 2=G 3=RG 4=B 5=RB 6=GB 7=RGB)
+_mode = None       # "scan" | "calibrate" | None
+_leds = None       # LED bitmask active in calibration (1=R 2=G 3=RG 4=B 5=RB 6=GB 7=RGB)
+_brightness = None # last brightness sent to the live daemon
 
 
 def _kill_daemon() -> None:
     """Terminate the daemon and wait for it to exit."""
-    global _proc, _mode, _leds
+    global _proc, _mode, _leds, _brightness
     _mode = None
     _leds = None
+    _brightness = None
     if _proc is not None and _proc.poll() is None:
         try:
             _proc.stdin.write("quit\n")
@@ -182,7 +184,7 @@ def start_calibration(brightness: int = None, leds: int = 7) -> None:
     current is updated (no LUT reprogram).  If the LED combination changes, the
     daemon is relaunched so the LUT is reprogrammed with the new led_select value.
     """
-    global _mode, _leds
+    global _mode, _leds, _brightness
     if brightness is not None:
         if not 0 <= brightness <= 255:
             raise ValueError(f"brightness must be 0-255, got {brightness}")
@@ -196,20 +198,35 @@ def start_calibration(brightness: int = None, leds: int = 7) -> None:
 
     if _daemon_alive() and _mode == "calibrate" and _leds == leds:
         # Same LED combination — just update brightness via SetLedCurrents (no LUT reprogram).
-        if brightness is not None:
+        if brightness is not None and _brightness != brightness:
             try:
                 _send_command(f"brightness {brightness}")
+                _brightness = brightness
                 return
             except RuntimeError:
                 # SetLedCurrents failed — DLPC350 in bad state; relaunch from scratch.
                 pass
+        elif brightness is None or _brightness == brightness:
+            return
 
-    # Relaunch: new LED combination, not yet in calibrate mode, or brightness cmd failed.
     # Pass brightness as -1 if not specified (daemon leaves LED current unchanged).
     bri_arg = str(brightness) if brightness is not None else "-1"
+    if _daemon_alive():
+        try:
+            _send_command(f"calibrate {bri_arg} {leds}")
+            _mode = "calibrate"
+            _leds = leds
+            if brightness is not None:
+                _brightness = brightness
+            return
+        except RuntimeError:
+            pass
+
     _launch_daemon(["calibrate", bri_arg, str(leds)])
     _mode = "calibrate"
     _leds = leds
+    if brightness is not None:
+        _brightness = brightness
 
 
 def set_brightness(level: int) -> None:
@@ -217,12 +234,22 @@ def set_brightness(level: int) -> None:
     Set LED current on all three channels (0-255). Does not affect the
     running pattern sequence. 255 = full, 0 = off.
     """
+    global _brightness
     if not 0 <= level <= 255:
         raise ValueError(f"brightness must be 0-255, got {level}")
     if level < BRIGHTNESS_MIN:
         raise ValueError(
             f"brightness {level} is below the DLPC350 minimum safe value ({BRIGHTNESS_MIN})"
         )
+    if _daemon_alive():
+        if _brightness == level:
+            return
+        try:
+            _send_command(f"brightness {level}")
+            _brightness = level
+            return
+        except RuntimeError:
+            pass
     result = subprocess.run(
         [_BRIGHTNESS, str(level)],
         capture_output=True,
@@ -236,6 +263,7 @@ def set_brightness(level: int) -> None:
         )
     if result.stdout:
         print(result.stdout.strip())
+    _brightness = level
 
 
 def sleep() -> None:

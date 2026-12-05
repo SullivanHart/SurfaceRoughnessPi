@@ -9,6 +9,9 @@ import sys
 import argparse
 import json
 import subprocess
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from enum import Enum
 import RPi.GPIO as GPIO
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -185,6 +188,198 @@ ser = None
 thread = None
 
 # -------------------------------
+# Deterministic UI State Machine
+# -------------------------------
+class ScannerState(Enum):
+    BOOT_INIT = "BOOT_INIT"
+    WAIT_CAM = "WAIT_CAM"
+    WAIT_PROJ = "WAIT_PROJ"
+    NO_CALIB = "NO_CALIB"
+    SCAN_READY = "SCAN_READY"
+    SCAN_SETTLE = "SCAN_SETTLE"
+    SCAN_CAP = "SCAN_CAP"
+    SCAN_RECON = "SCAN_RECON"
+    SCAN_ANALYZE = "SCAN_ANALYZE"
+    SCAN_RESULT = "SCAN_RESULT"
+    SCAN_ERR = "SCAN_ERR"
+    CALIB_INIT = "CALIB_INIT"
+    CALIB_READY = "CALIB_READY"
+    CALIB_CAP = "CALIB_CAP"
+    CALIB_COMPUTE = "CALIB_COMPUTE"
+    CALIB_WAIT_OFF = "CALIB_WAIT_OFF"
+    RESTARTING = "RESTARTING"
+
+
+INPUT_READY_STATES = frozenset({
+    ScannerState.SCAN_READY,
+    ScannerState.SCAN_RESULT,
+    ScannerState.SCAN_ERR,
+    ScannerState.CALIB_READY,
+})
+
+HEARTBEAT_INTERVAL_S = 2.0
+
+serial_lock = threading.Lock()
+state_lock = threading.Lock()
+fsm_wakeup = threading.Event()
+esp_hello_event = threading.Event()
+trigger_event = threading.Event()
+heartbeat_stop = threading.Event()
+heartbeat_thread = None
+
+current_state = ScannerState.BOOT_INIT
+desired_calib_mode = False
+last_esp_pong = 0.0
+
+overlay_lock = threading.Lock()
+overlay_proc = None
+overlay_thread = None
+
+
+def send_raw(msg: str) -> bool:
+    with serial_lock:
+        if ser is None or not ser.is_open:
+            return False
+        try:
+            ser.write((msg + "\n").encode("ascii"))
+            ser.flush()
+            return True
+        except Exception as e:
+            print(f"Serial write failed ({msg}): {e}")
+            return False
+
+
+def send_status(msg: str) -> None:
+    if not send_raw(msg):
+        print(f"Serial unavailable; status not sent: {msg}")
+
+
+def set_state(new_state: ScannerState, wire_msg: str | None = None) -> None:
+    global current_state
+    with state_lock:
+        current_state = new_state
+        if new_state not in INPUT_READY_STATES:
+            trigger_event.clear()
+    msg = wire_msg if wire_msg is not None else f"ST {new_state.value}"
+    send_status(msg)
+
+
+def get_state() -> ScannerState:
+    with state_lock:
+        return current_state
+
+
+def get_desired_calib_mode() -> bool:
+    with state_lock:
+        return desired_calib_mode
+
+
+def calibration_file_valid() -> bool:
+    if not CALIB_OUT.exists():
+        return False
+    try:
+        with np.load(str(CALIB_OUT)) as data:
+            return all(k in data.files for k in ("mtxL", "distL", "mtxR", "distR", "R", "T"))
+    except Exception as e:
+        print(f"Calibration file {CALIB_OUT} invalid: {e}")
+        return False
+
+
+def _heartbeat_loop():
+    while not heartbeat_stop.wait(HEARTBEAT_INTERVAL_S):
+        send_raw("HB")
+
+
+def start_heartbeat():
+    global heartbeat_thread
+    heartbeat_stop.clear()
+    heartbeat_thread = threading.Thread(target=_heartbeat_loop, name="esp-heartbeat", daemon=True)
+    heartbeat_thread.start()
+
+
+def stop_heartbeat():
+    global heartbeat_thread
+    heartbeat_stop.set()
+    if heartbeat_thread is not None and heartbeat_thread.is_alive():
+        heartbeat_thread.join(timeout=1.0)
+    heartbeat_thread = None
+
+
+def cancel_background_overlay():
+    global overlay_proc
+    with overlay_lock:
+        proc = overlay_proc
+        overlay_proc = None
+    if proc is not None and proc.poll() is None:
+        print("Cancelling in-progress background overlay before starting next scan...")
+        try:
+            proc.terminate()
+            proc.wait(timeout=2.0)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+
+def launch_background_overlay():
+    """Run presentation overlay/preview asynchronously so scanner is immediately ready for next scan."""
+    global overlay_thread
+    grid_file = project_path(args.roughness_save_grid)
+    if not grid_file.exists():
+        return
+
+    cancel_background_overlay()
+
+    def _worker():
+        global overlay_proc
+        try:
+            overlay_cmd = [
+                sys.executable,
+                str(TOOLS_DIR / "presentation" / "overlay_ply_grid.py"),
+                str(project_path(args.recon_out)),
+                "--roughness-grid",
+                str(grid_file),
+                "--show-grid-lines",
+                "--out",
+                str(project_path(args.roughness_out_ply)),
+            ]
+            print("\n=== Generating colorized roughness point cloud (background) ===")
+            proc = subprocess.Popen(overlay_cmd, cwd=BASE_DIR)
+            with overlay_lock:
+                overlay_proc = proc
+            rc = proc.wait()
+            with overlay_lock:
+                if overlay_proc is proc:
+                    overlay_proc = None
+            if rc != 0:
+                print(f"Background overlay ended with code {rc}")
+                return
+
+            if args.render_preview:
+                render_cmd = [
+                    sys.executable,
+                    str(TOOLS_DIR / "presentation" / "ply_to_png.py"),
+                    str(project_path(args.roughness_out_ply)),
+                    "--color",
+                    "ply",
+                    "--out",
+                    str(project_path(args.preview_out)),
+                ]
+                proc2 = subprocess.Popen(render_cmd, cwd=BASE_DIR)
+                with overlay_lock:
+                    overlay_proc = proc2
+                proc2.wait()
+                with overlay_lock:
+                    if overlay_proc is proc2:
+                        overlay_proc = None
+        except Exception as e:
+            print(f"Warning: background roughness visual overlay / preview failed: {e}")
+
+    overlay_thread = threading.Thread(target=_worker, name="bg-overlay", daemon=True)
+    overlay_thread.start()
+
+# -------------------------------
 # Helpers
 # -------------------------------
 def clear_directory(path: Path):
@@ -326,16 +521,78 @@ def ensure_projector_scan():
     proj.set_brightness(args.brightness)
 
 
-def wait_for_projector_scan():
-    send_status("WAIT_PROJECTOR")
-    while True:
-        try:
-            ensure_projector_scan()
-            print(f"Projector: scan sequence ready  brightness={args.brightness}  cam_exposure={args.exposure}us  proj_pattern={args.proj_pattern_ms}ms")
-            return
-        except Exception as e:
-            send_status("WAIT_PROJECTOR")
-            sleep_retry(f"Projector unavailable or not ready: {e}")
+def init_cameras_once():
+    global camera_left, camera_right, converter_left, converter_right
+    factory = pylon.TlFactory.GetInstance()
+    devices = factory.EnumerateDevices()
+    if len(devices) < 2:
+        raise RuntimeError(f"Need 2 cameras connected, found {len(devices)}")
+
+    camera_left = pylon.InstantCamera(factory.CreateDevice(devices[1]))
+    camera_right = pylon.InstantCamera(factory.CreateDevice(devices[0]))
+    camera_left.Open()
+    camera_right.Open()
+    setup_camera(camera_left)
+    setup_camera(camera_right)
+    converter_left = make_converter()
+    converter_right = make_converter()
+    print("Left:", camera_left.GetDeviceInfo().GetModelName())
+    print("Right:", camera_right.GetDeviceInfo().GetModelName())
+    dump_camera_state(camera_left, "LEFT startup")
+    dump_camera_state(camera_right, "RIGHT startup")
+
+
+def init_projector_once(for_calib: bool):
+    if for_calib:
+        proj.start_calibration(args.brightness)
+        print(f"Projector: calibration sequence ready  brightness={args.brightness}  cam_exposure={args.calib_exposure}us")
+    else:
+        ensure_projector_scan()
+        print(f"Projector: scan sequence ready  brightness={args.brightness}  cam_exposure={args.exposure}us  proj_pattern={args.proj_pattern_ms}ms")
+
+
+def wait_for_hardware():
+    """Initialize cameras and projector in parallel; retry only whichever subsystem is missing."""
+    cam_ready = False
+    proj_ready = False
+    proj_for_calib = get_desired_calib_mode()
+
+    while not (cam_ready and proj_ready):
+        if ser is None or not ser.is_open:
+            raise RuntimeError("Serial port closed during hardware init")
+
+        tasks = {}
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            if not cam_ready:
+                tasks["cam"] = pool.submit(init_cameras_once)
+            if not proj_ready:
+                proj_for_calib = get_desired_calib_mode()
+                tasks["proj"] = pool.submit(init_projector_once, proj_for_calib)
+
+            cam_err = None
+            proj_err = None
+            if "cam" in tasks:
+                try:
+                    tasks["cam"].result()
+                    cam_ready = True
+                except Exception as e:
+                    close_cameras()
+                    cam_err = e
+            if "proj" in tasks:
+                try:
+                    tasks["proj"].result()
+                    proj_ready = True
+                except Exception as e:
+                    proj_err = e
+
+        if not cam_ready:
+            set_state(ScannerState.WAIT_CAM)
+            sleep_retry(f"Cameras unavailable or not ready: {cam_err}")
+        elif not proj_ready:
+            set_state(ScannerState.WAIT_PROJ)
+            sleep_retry(f"Projector unavailable or not ready: {proj_err}")
+
+    return proj_for_calib
 
 
 def setup_camera(cam):
@@ -361,43 +618,38 @@ def make_converter():
     return converter
 
 
-def wait_for_cameras():
-    global camera_left, camera_right, converter_left, converter_right
-    factory = pylon.TlFactory.GetInstance()
-    send_status("WAIT_CAMERAS")
+def wait_for_serial_and_handshake():
+    global ser, thread
     while True:
         try:
-            devices = factory.EnumerateDevices()
-            if len(devices) < 2:
-                raise RuntimeError(f"Need 2 cameras connected, found {len(devices)}")
+            esp_hello_event.clear()
+            ser = serial.Serial()
+            ser.port = SERIAL_PORT
+            ser.baudrate = SERIAL_BAUD
+            ser.timeout = 0.1
+            ser.dsrdtr = False
+            ser.rtscts = False
+            ser.open()
+            ser.reset_input_buffer()
+            print(f"Serial opened: {SERIAL_PORT}")
 
-            camera_left = pylon.InstantCamera(factory.CreateDevice(devices[1]))
-            camera_right = pylon.InstantCamera(factory.CreateDevice(devices[0]))
-            camera_left.Open()
-            camera_right.Open()
-            setup_camera(camera_left)
-            setup_camera(camera_right)
-            converter_left = make_converter()
-            converter_right = make_converter()
-            print("Left:", camera_left.GetDeviceInfo().GetModelName())
-            print("Right:", camera_right.GetDeviceInfo().GetModelName())
-            dump_camera_state(camera_left, "LEFT startup")
-            dump_camera_state(camera_right, "RIGHT startup")
-            return
-        except Exception as e:
-            close_cameras()
-            send_status("WAIT_CAMERAS")
-            sleep_retry(f"Cameras unavailable or not ready: {e}")
+            thread = ReaderThread(ser, TriggerHandler)
+            thread.start()
 
+            # Fast handshake: ping ESP32 until it replies with HELLO SW=<0|1>
+            deadline = now_s() + 2.5
+            while now_s() < deadline and not esp_hello_event.is_set():
+                send_raw("PING")
+                if esp_hello_event.wait(0.15):
+                    break
 
-def wait_for_serial():
-    global ser
-    while True:
-        try:
-            ser = serial.Serial(SERIAL_PORT, SERIAL_BAUD, timeout=0.1)
-            time.sleep(2)
-            print(f"Serial ready: {SERIAL_PORT}")
-            send_status("SYSTEM_BOOT")
+            if esp_hello_event.is_set():
+                print(f"ESP32 handshake OK (calib_switch={'ON' if get_desired_calib_mode() else 'OFF'})")
+            else:
+                print("ESP32 did not answer PING within 2.5s; continuing with default switch=OFF")
+
+            start_heartbeat()
+            set_state(ScannerState.BOOT_INIT)
             return
         except Exception as e:
             close_serial()
@@ -425,6 +677,7 @@ def close_cameras():
 
 def close_serial():
     global ser, thread
+    stop_heartbeat()
     try:
         if thread is not None:
             thread.close()
@@ -440,6 +693,7 @@ def close_serial():
 
 
 def cleanup_runtime():
+    cancel_background_overlay()
     close_serial()
     close_cameras()
     try:
@@ -522,7 +776,13 @@ print(
 )
 
 
-def send_result(metrics_path):
+class PostprocessError(RuntimeError):
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+def format_result_message(metrics_path) -> str | None:
     try:
         metrics = json.loads(Path(metrics_path).read_text())
         sa = float(metrics["sa_um"])
@@ -532,17 +792,18 @@ def send_result(metrics_path):
         raw_svr = float(metrics.get("svr_raw_um", svr))
         if noise > 0:
             print(f"Roughness Result: Sa={sa:.1f} um, Sq={sq:.1f} um, Svr={svr:.1f} um (noise floor: {noise:.1f} um, raw Svr: {raw_svr:.1f} um)")
-            send_status(f"RESULT SA={sa:.1f} SQ={sq:.1f} SVR={svr:.1f} NF={noise:.1f}")
-        else:
-            print(f"Roughness Result: Sa={sa:.1f} um, Sq={sq:.1f} um, Svr={svr:.1f} um")
-            send_status(f"RESULT SA={sa:.1f} SQ={sq:.1f} SVR={svr:.1f}")
+            return f"ST RESULT SA={sa:.1f} SQ={sq:.1f} SVR={svr:.1f} NF={noise:.1f}"
+        print(f"Roughness Result: Sa={sa:.1f} um, Sq={sq:.1f} um, Svr={svr:.1f} um")
+        return f"ST RESULT SA={sa:.1f} SQ={sq:.1f} SVR={svr:.1f}"
     except Exception as e:
-        print(f"Could not send roughness result: {e}")
+        print(f"Could not read roughness result: {e}")
+        return None
 
 
 def run_postprocess():
     if args.no_postprocess:
         print("Post-processing disabled (--no-postprocess)")
+        set_state(ScannerState.SCAN_READY)
         return
 
     if args.recon_mode == "phase":
@@ -626,46 +887,29 @@ def run_postprocess():
         if not args.debug_reconstruction:
             recon_cmd.extend(["--no-debug", "--no-bit-debug"])
 
-    send_status("RECONSTRUCTING")
-    run_command("Reconstructing point cloud", recon_cmd)
+    set_state(ScannerState.SCAN_RECON)
+    try:
+        run_command("Reconstructing point cloud", recon_cmd)
+    except Exception as e:
+        raise PostprocessError("NO_SURFACE", f"Reconstruction failed: {e}") from e
 
-    send_status("ROUGHNESS")
-    run_roughness_analysis()
-    if args.roughness_metrics_out:
-        send_result(project_path(args.roughness_metrics_out))
+    set_state(ScannerState.SCAN_ANALYZE)
+    try:
+        run_roughness_analysis()
+    except Exception as e:
+        raise PostprocessError("ROUGHNESS_ERR", f"Roughness analysis failed: {e}") from e
 
-    grid_file = project_path(args.roughness_save_grid)
-    if grid_file.exists():
-        try:
-            overlay_cmd = [
-                sys.executable,
-                str(TOOLS_DIR / "presentation" / "overlay_ply_grid.py"),
-                str(project_path(args.recon_out)),
-                "--roughness-grid",
-                str(grid_file),
-                "--show-grid-lines",
-                "--out",
-                str(project_path(args.roughness_out_ply)),
-            ]
-            run_command("Generating colorized roughness point cloud", overlay_cmd)
+    result_msg = format_result_message(project_path(args.roughness_metrics_out)) if args.roughness_metrics_out else None
+    if result_msg:
+        set_state(ScannerState.SCAN_RESULT, result_msg)
+    else:
+        set_state(ScannerState.SCAN_READY)
 
-            if args.render_preview:
-                render_cmd = [
-                    sys.executable,
-                    str(TOOLS_DIR / "presentation" / "ply_to_png.py"),
-                    str(project_path(args.roughness_out_ply)),
-                    "--color",
-                    "ply",
-                    "--out",
-                    str(project_path(args.preview_out)),
-                ]
-                run_command("Generating live preview image", render_cmd)
-        except Exception as e:
-            print(f"Warning: could not generate roughness visual overlay / preview: {e}")
+    # Run presentation overlay asynchronously so the scanner is immediately ready for the next scan
+    launch_background_overlay()
 
     if args.verify:
         try:
-            send_status("VERIFYING")
             verify_cmd = [
                 sys.executable,
                 str(TOOLS_DIR / "metrology" / "verify_scan.py"),
@@ -791,42 +1035,61 @@ GPIO.setup(PROJECTOR_TRIGGER_PIN, GPIO.OUT, initial=GPIO.LOW)
 # -------------------------------
 # Scan routine
 # -------------------------------
-scan_in_progress = False
 scan_count = 0
 last_scan_end = 0.0
-SCAN_COOLDOWN_S = 1.0
+SCAN_COOLDOWN_S = 0.5
 
-calibration_mode = False
-calib_capturing = False
 calib_frame_count = 0
 calib_objpoints = []
 calib_pts_l = []
 calib_pts_r = []
 calib_img_size = None
 
-def run_scan():
-    global scan_in_progress, scan_count, last_scan_end
 
-    if scan_in_progress:
-        print("Scan ignored: already running")
-        send_status("SCANNING")
-        return
+def enter_scan_idle():
+    if calibration_file_valid():
+        set_state(ScannerState.SCAN_READY)
+    else:
+        print(f"Calibration file missing or invalid: {CALIB_OUT}")
+        set_state(ScannerState.NO_CALIB)
+
+
+def run_scan():
+    global scan_count, last_scan_end
 
     if now_s() - last_scan_end < SCAN_COOLDOWN_S:
         print("Scan ignored: cooldown")
         return
 
-    if camera_left is None or camera_right is None or not camera_left.IsOpen() or not camera_right.IsOpen() or camera_left.IsCameraDeviceRemoved() or camera_right.IsCameraDeviceRemoved():
+    if not calibration_file_valid():
+        print(f"Scan aborted: missing or invalid calibration {CALIB_OUT}")
+        set_state(ScannerState.NO_CALIB)
+        return
+
+    if (
+        camera_left is None
+        or camera_right is None
+        or not camera_left.IsOpen()
+        or not camera_right.IsOpen()
+        or camera_left.IsCameraDeviceRemoved()
+        or camera_right.IsCameraDeviceRemoved()
+    ):
         print("Scan aborted: camera missing or disconnected")
-        send_status("WAIT_CAMERAS")
+        set_state(ScannerState.WAIT_CAM)
         raise RuntimeError("Camera missing or disconnected at scan start")
 
-    send_status("SCANNING")
-    scan_in_progress = True
+    cancel_background_overlay()
     scan_count += 1
+    set_state(ScannerState.SCAN_SETTLE)
 
     try:
-        ensure_projector_scan()
+        try:
+            ensure_projector_scan()
+        except Exception as e:
+            print(f"Projector error at scan start: {e}")
+            set_state(ScannerState.SCAN_ERR, "ST SCAN_ERR PROJ_ERR")
+            return
+
         print(f"\n=== Starting scan {scan_count} ===")
 
         clear_directory(CAPTURE_DIR_LEFT)
@@ -846,6 +1109,7 @@ def run_scan():
             print(f"Holding steady: settling for {args.settle_delay:g}s...")
             time.sleep(args.settle_delay)
 
+        set_state(ScannerState.SCAN_CAP, f"ST SCAN_CAP 0/{PROJECTOR_SLOT_COUNT}")
         t_burst_start = time.time()
 
         for burst_idx in range(args.burst_count):
@@ -856,7 +1120,7 @@ def run_scan():
 
             for slot_idx in range(PROJECTOR_SLOT_COUNT):
                 if camera_left.IsCameraDeviceRemoved() or camera_right.IsCameraDeviceRemoved():
-                    send_status("CAMERA_ERR")
+                    set_state(ScannerState.WAIT_CAM)
                     raise RuntimeError(f"Camera disconnected during scan at slot {slot_idx:02d}")
 
                 save_idx = CAPTURE_BY_SLOT.get(slot_idx)
@@ -869,15 +1133,7 @@ def run_scan():
                 if not wait_for_trigger_lines_low():
                     print("  WARNING: trigger line stuck HIGH")
 
-                print(
-                    "  Before pulse:",
-                    "L=", get_line1_status(camera_left),
-                    "R=", get_line1_status(camera_right)
-                )
-
                 fire_trigger()
-
-                print("  Trigger fired")
 
                 try:
                     grab_left = camera_left.RetrieveResult(
@@ -893,14 +1149,12 @@ def run_scan():
                 except Exception as e:
                     consecutive_failures += 1
                     print(f"  TIMEOUT slot {slot_idx:02d} (failure {consecutive_failures}/3): {e}")
-                    print(
-                        "  After timeout:",
-                        "L=", get_line1_status(camera_left),
-                        "R=", get_line1_status(camera_right)
-                    )
-                    if camera_left.IsCameraDeviceRemoved() or camera_right.IsCameraDeviceRemoved() or consecutive_failures >= 3:
-                        send_status("CAMERA_ERR")
-                        raise RuntimeError(f"Aborting scan due to camera disconnection / repeated timeouts at slot {slot_idx:02d}") from e
+                    if camera_left.IsCameraDeviceRemoved() or camera_right.IsCameraDeviceRemoved():
+                        set_state(ScannerState.WAIT_CAM)
+                        raise RuntimeError(f"Camera disconnected at slot {slot_idx:02d}") from e
+                    if consecutive_failures >= 3:
+                        set_state(ScannerState.SCAN_ERR, "ST SCAN_ERR CAM_ERR")
+                        return
 
                     time.sleep(INTER_PATTERN_DELAY_S)
                     continue
@@ -923,26 +1177,20 @@ def run_scan():
                                 accum_right[save_idx] += img_right.astype(np.uint16)
                                 accum_count[save_idx] += 1
 
-                        print(f"  Grabbed pair {save_idx:02d} (RAM buffer)")
                         if burst_idx == 0:
                             saved_count += 1
-                    else:
-                        print(f"  Skipped slot {slot_idx:02d}")
-
-                    try:
-                        print(
-                            "  timestamps:",
-                            grab_left.TimeStamp,
-                            grab_right.TimeStamp
-                        )
-                    except Exception:
-                        pass
+                            if saved_count % 4 == 0 or saved_count == EXPECTED_CAPTURE_COUNT:
+                                set_state(ScannerState.SCAN_CAP, f"ST SCAN_CAP {saved_count}/{EXPECTED_CAPTURE_COUNT}")
                 else:
                     consecutive_failures += 1
                     print(f"  Grab failed slot {slot_idx:02d} (failure {consecutive_failures}/3)")
+                    grab_left.Release()
+                    grab_right.Release()
                     if consecutive_failures >= 3:
-                        send_status("CAMERA_ERR")
-                        raise RuntimeError(f"Aborting scan due to consecutive grab failures at slot {slot_idx:02d}")
+                        set_state(ScannerState.SCAN_ERR, "ST SCAN_ERR CAM_ERR")
+                        return
+                    time.sleep(INTER_PATTERN_DELAY_S)
+                    continue
 
                 grab_left.Release()
                 grab_right.Release()
@@ -975,46 +1223,29 @@ def run_scan():
         if saved_count == EXPECTED_CAPTURE_COUNT:
             try:
                 run_postprocess()
-                send_status("ANALYSIS_DONE")
+            except PostprocessError as e:
+                print(f"Post-processing failed ({e.code}): {e}")
+                set_state(ScannerState.SCAN_ERR, f"ST SCAN_ERR {e.code}")
             except Exception as e:
                 print(f"Post-processing failed: {e}")
-                send_status("ANALYSIS_FAIL")
+                set_state(ScannerState.SCAN_ERR, "ST SCAN_ERR ROUGHNESS_ERR")
         else:
             print("Skipping post-processing because the scan is incomplete.")
-            send_status("SCAN_INCOMPLETE")
+            set_state(ScannerState.SCAN_ERR, "ST SCAN_ERR INCOMPLETE")
 
     finally:
-        scan_in_progress = False
         last_scan_end = now_s()
-        send_status("SCAN_DONE")
 
 
 # -------------------------------
-# Calibration mode
+# Calibration mode (level-driven via toggle switch)
 # -------------------------------
-
-def send_status(msg: str) -> None:
-    if ser is None or not ser.is_open:
-        print(f"Serial unavailable; status not sent: {msg}")
-        return
-    try:
-        ser.write((msg + "\n").encode())
-    except Exception as e:
-        print(f"Serial write failed: {e}")
-
-
 def enter_calibration_mode():
-    global calibration_mode, calib_frame_count, calib_objpoints, calib_pts_l, calib_pts_r, calib_img_size
-
-    if calibration_mode:
-        print("Already in calibration mode")
-        return
-
-    if scan_in_progress:
-        print("Cannot enter calibration mode: scan in progress")
-        return
+    global calib_frame_count, calib_objpoints, calib_pts_l, calib_pts_r, calib_img_size
 
     print("\n=== Entering ChArUco calibration mode ===")
+    set_state(ScannerState.CALIB_INIT)
+    cancel_background_overlay()
     clear_directory(CALIB_DIR_LEFT)
     clear_directory(CALIB_DIR_RIGHT)
     calib_frame_count = 0
@@ -1028,230 +1259,213 @@ def enter_calibration_mode():
     try:
         proj.start_calibration(args.brightness)
     except Exception as e:
-        print(f"Projector switch failed: {e}")
+        print(f"Projector switch to calibration failed: {e}")
         set_cameras_exposure(args.exposure)
-        send_status("CALIB_FAIL")
+        set_state(ScannerState.CALIB_WAIT_OFF, "ST CALIB_WAIT_OFF FAILED")
         return
 
-    # Projector's internal DISP_STOP may leave TRIG_OUT in an uncertain state.
-    # Settle, then flush any frames the cameras accumulated during the switch.
-    time.sleep(0.5)
+    time.sleep(0.35)
     flush_stale_frames(camera_left, "LEFT")
     flush_stale_frames(camera_right, "RIGHT")
 
-    calibration_mode = True
     print(
         f"ChArUco calibration ready ({CHARUCO_SQUARES_X}x{CHARUCO_SQUARES_Y}, "
         f"{SQUARE_SIZE_MM:g}mm square, {MARKER_SIZE_MM:g}mm marker, exposure={args.calib_exposure}us). "
-        f"CALIB_TRIGGER to capture (need {MIN_CALIB_FRAMES}-{MAX_CALIB_FRAMES}), CALIB_OFF to compute/save."
+        f"Press trigger to capture (need {MIN_CALIB_FRAMES}-{MAX_CALIB_FRAMES}), untoggle switch to save/exit."
     )
-    send_status("CALIB_MODE")
+    set_state(ScannerState.CALIB_READY, f"ST CALIB_READY 0/{MAX_CALIB_FRAMES} {MIN_CALIB_FRAMES}")
 
 
 def capture_calibration_frame():
-    global calib_capturing, calib_frame_count, calib_img_size
+    global calib_frame_count, calib_img_size
 
-    if scan_in_progress:
-        print("Capture ignored: scan in progress")
-        return
-    if calib_capturing:
-        print("Capture ignored: calibration capture already in progress")
-        return
+    next_num = calib_frame_count + 1
+    print(f"\nCalib frame {next_num}/{MAX_CALIB_FRAMES}")
+    set_state(ScannerState.CALIB_CAP, f"ST CALIB_CAP {next_num}/{MAX_CALIB_FRAMES}")
 
-    calib_capturing = True
+    flush_stale_frames(camera_left, "LEFT")
+    flush_stale_frames(camera_right, "RIGHT")
+    wait_for_trigger_lines_low()
+    fire_trigger()
+
     try:
-        print(f"\nCalib frame {calib_frame_count + 1}/{MAX_CALIB_FRAMES}")
+        grab_left = camera_left.RetrieveResult(CALIB_FRAME_TIMEOUT_MS, pylon.TimeoutHandling_ThrowException)
+        grab_right = camera_right.RetrieveResult(CALIB_FRAME_TIMEOUT_MS, pylon.TimeoutHandling_ThrowException)
+    except Exception as e:
+        print(f"  TIMEOUT — camera did not trigger within {CALIB_FRAME_TIMEOUT_MS}ms: {e}")
+        set_state(ScannerState.CALIB_READY, f"ST CALIB_BAD {calib_frame_count}/{MAX_CALIB_FRAMES} TIMEOUT")
+        return
 
-        flush_stale_frames(camera_left, "LEFT")
-        flush_stale_frames(camera_right, "RIGHT")
-
-        lines_low = wait_for_trigger_lines_low()
-        print(f"  Line1 before pulse: L={get_line1_status(camera_left)} R={get_line1_status(camera_right)} (wait_low={'OK' if lines_low else 'TIMEOUT'})")
-
-        fire_trigger()
-        print(f"  Line1 after  pulse: L={get_line1_status(camera_left)} R={get_line1_status(camera_right)}")
-
-        try:
-            grab_left = camera_left.RetrieveResult(CALIB_FRAME_TIMEOUT_MS, pylon.TimeoutHandling_ThrowException)
-            grab_right = camera_right.RetrieveResult(CALIB_FRAME_TIMEOUT_MS, pylon.TimeoutHandling_ThrowException)
-        except Exception as e:
-            print(f"  TIMEOUT — camera did not trigger within {CALIB_FRAME_TIMEOUT_MS}ms: {e}")
-            print(f"  Line1 after timeout: L={get_line1_status(camera_left)} R={get_line1_status(camera_right)}")
-            print("  → Projector may not be firing TRIG_OUT in calibration sequence")
-            send_status("FRAME ERR")
-            return
-
-        print(f"  GrabSucceeded: L={grab_left.GrabSucceeded()} R={grab_right.GrabSucceeded()}")
-
-        if not (grab_left.GrabSucceeded() and grab_right.GrabSucceeded()):
-            print(f"  Grab failed — L error: {grab_left.GetErrorDescription()}  R error: {grab_right.GetErrorDescription()}")
-            grab_left.Release()
-            grab_right.Release()
-            send_status("FRAME ERR")
-            return
-
-        img_left = converter_left.Convert(grab_left).GetArray()
-        img_right = converter_right.Convert(grab_right).GetArray()
+    if not (grab_left.GrabSucceeded() and grab_right.GrabSucceeded()):
+        print(f"  Grab failed — L: {grab_left.GetErrorDescription()}  R: {grab_right.GetErrorDescription()}")
         grab_left.Release()
         grab_right.Release()
+        set_state(ScannerState.CALIB_READY, f"ST CALIB_BAD {calib_frame_count}/{MAX_CALIB_FRAMES} GRAB_ERR")
+        return
 
-        gray_l = cv2.cvtColor(img_left, cv2.COLOR_BGR2GRAY)
-        gray_r = cv2.cvtColor(img_right, cv2.COLOR_BGR2GRAY)
-        if calib_img_size is None:
-            calib_img_size = gray_l.shape[::-1]
+    img_left = converter_left.Convert(grab_left).GetArray()
+    img_right = converter_right.Convert(grab_right).GetArray()
+    grab_left.Release()
+    grab_right.Release()
 
-        corners_l, ids_l, marker_corners_l, marker_ids_l = detect_charuco(gray_l)
-        corners_r, ids_r, marker_corners_r, marker_ids_r = detect_charuco(gray_r)
-        n_l = 0 if ids_l is None else len(ids_l)
-        n_r = 0 if ids_r is None else len(ids_r)
+    gray_l = cv2.cvtColor(img_left, cv2.COLOR_BGR2GRAY)
+    gray_r = cv2.cvtColor(img_right, cv2.COLOR_BGR2GRAY)
+    if calib_img_size is None:
+        calib_img_size = gray_l.shape[::-1]
 
-        crop_l, _ = charuco_detection_roi(gray_l, corners_l, marker_corners_l)
-        crop_r, _ = charuco_detection_roi(gray_r, corners_r, marker_corners_r)
-        sharp_l = cv2.Laplacian(crop_l, cv2.CV_64F).var()
-        sharp_r = cv2.Laplacian(crop_r, cv2.CV_64F).var()
+    corners_l, ids_l, marker_corners_l, marker_ids_l = detect_charuco(gray_l)
+    corners_r, ids_r, marker_corners_r, marker_ids_r = detect_charuco(gray_r)
+    n_l = 0 if ids_l is None else len(ids_l)
+    n_r = 0 if ids_r is None else len(ids_r)
 
-        print(f"  Image shape: L={img_left.shape} R={img_right.shape}")
-        print(f"  Board brightness: L_mean={crop_l.mean():.1f} R_mean={crop_r.mean():.1f}")
-        print(f"  Board sharpness:  L={sharp_l:.1f} R={sharp_r:.1f}")
-        print(f"  ChArUco corners ({CHARUCO_SQUARES_X}x{CHARUCO_SQUARES_Y}): L={n_l} R={n_r}")
+    crop_l, _ = charuco_detection_roi(gray_l, corners_l, marker_corners_l)
+    crop_r, _ = charuco_detection_roi(gray_r, corners_r, marker_corners_r)
+    sharp_l = cv2.Laplacian(crop_l, cv2.CV_64F).var()
+    sharp_r = cv2.Laplacian(crop_r, cv2.CV_64F).var()
 
-        cv2.imwrite(str(CALIB_DEBUG_DIR / "charuco_left.png"), draw_charuco_debug(img_left, corners_l, ids_l, marker_corners_l, marker_ids_l))
-        cv2.imwrite(str(CALIB_DEBUG_DIR / "charuco_right.png"), draw_charuco_debug(img_right, corners_r, ids_r, marker_corners_r, marker_ids_r))
-        cv2.imwrite(str(CALIB_DEBUG_DIR / "gray_left.png"), gray_l)
-        cv2.imwrite(str(CALIB_DEBUG_DIR / "gray_right.png"), gray_r)
+    print(f"  Board brightness: L_mean={crop_l.mean():.1f} R_mean={crop_r.mean():.1f}")
+    print(f"  Board sharpness:  L={sharp_l:.1f} R={sharp_r:.1f}")
+    print(f"  ChArUco corners ({CHARUCO_SQUARES_X}x{CHARUCO_SQUARES_Y}): L={n_l} R={n_r}")
 
-        if ids_l is None or ids_r is None:
-            print("  → No ChArUco corners found in one or both cameras")
-            send_status("FRAME BAD")
-            return
+    cv2.imwrite(str(CALIB_DEBUG_DIR / "charuco_left.png"), draw_charuco_debug(img_left, corners_l, ids_l, marker_corners_l, marker_ids_l))
+    cv2.imwrite(str(CALIB_DEBUG_DIR / "charuco_right.png"), draw_charuco_debug(img_right, corners_r, ids_r, marker_corners_r, marker_ids_r))
+    cv2.imwrite(str(CALIB_DEBUG_DIR / "gray_left.png"), gray_l)
+    cv2.imwrite(str(CALIB_DEBUG_DIR / "gray_right.png"), gray_r)
 
-        if sharp_l < args.calib_min_sharpness or sharp_r < args.calib_min_sharpness:
-            print(f"  → Board sharpness below {args.calib_min_sharpness:.1f}")
-            send_status("FRAME BAD")
-            return
+    if ids_l is None or ids_r is None:
+        print("  → No ChArUco corners found in one or both cameras")
+        set_state(ScannerState.CALIB_READY, f"ST CALIB_BAD {calib_frame_count}/{MAX_CALIB_FRAMES} NO_BOARD")
+        return
 
-        common, idx_l, idx_r = np.intersect1d(ids_l, ids_r, return_indices=True)
-        coverage_x, coverage_y = charuco_common_coverage(common)
-        print(f"  Common corners: {len(common)}  coverage: x={coverage_x:.2f} y={coverage_y:.2f}")
+    if sharp_l < args.calib_min_sharpness or sharp_r < args.calib_min_sharpness:
+        print(f"  → Board sharpness below {args.calib_min_sharpness:.1f}")
+        set_state(ScannerState.CALIB_READY, f"ST CALIB_BAD {calib_frame_count}/{MAX_CALIB_FRAMES} BLURRY")
+        return
 
-        if len(common) < args.calib_min_corners:
-            print(f"  → Need at least {args.calib_min_corners} common corners")
-            send_status("FRAME BAD")
-            return
+    common, idx_l, idx_r = np.intersect1d(ids_l, ids_r, return_indices=True)
+    coverage_x, coverage_y = charuco_common_coverage(common)
+    print(f"  Common corners: {len(common)}  coverage: x={coverage_x:.2f} y={coverage_y:.2f}")
 
-        if coverage_x < args.calib_min_coverage_x or coverage_y < args.calib_min_coverage_y:
-            print(f"  → Need board coverage at least x={args.calib_min_coverage_x:.2f} y={args.calib_min_coverage_y:.2f}")
-            send_status("FRAME BAD")
-            return
+    if len(common) < args.calib_min_corners:
+        print(f"  → Need at least {args.calib_min_corners} common corners")
+        set_state(ScannerState.CALIB_READY, f"ST CALIB_BAD {calib_frame_count}/{MAX_CALIB_FRAMES} FEW_CORNERS")
+        return
 
-        objp = CHARUCO_BOARD_POINTS[common].astype(np.float32)
-        pts_l = corners_l[idx_l].astype(np.float32)
-        pts_r = corners_r[idx_r].astype(np.float32)
+    if coverage_x < args.calib_min_coverage_x or coverage_y < args.calib_min_coverage_y:
+        print(f"  → Need board coverage at least x={args.calib_min_coverage_x:.2f} y={args.calib_min_coverage_y:.2f}")
+        set_state(ScannerState.CALIB_READY, f"ST CALIB_BAD {calib_frame_count}/{MAX_CALIB_FRAMES} LOW_COV")
+        return
 
-        calib_objpoints.append(objp)
-        calib_pts_l.append(pts_l)
-        calib_pts_r.append(pts_r)
+    objp = CHARUCO_BOARD_POINTS[common].astype(np.float32)
+    pts_l = corners_l[idx_l].astype(np.float32)
+    pts_r = corners_r[idx_r].astype(np.float32)
 
-        file_l = CALIB_DIR_LEFT / f"calib_{calib_frame_count:02d}.png"
-        file_r = CALIB_DIR_RIGHT / f"calib_{calib_frame_count:02d}.png"
-        cv2.imwrite(str(file_l), img_left)
-        cv2.imwrite(str(file_r), img_right)
-        calib_frame_count += 1
-        print(f"  Saved ({calib_frame_count}/{MAX_CALIB_FRAMES})")
-        send_status(f"FRAME {calib_frame_count}/{MAX_CALIB_FRAMES}")
+    calib_objpoints.append(objp)
+    calib_pts_l.append(pts_l)
+    calib_pts_r.append(pts_r)
 
-        if calib_frame_count >= MAX_CALIB_FRAMES:
-            finalize_calibration()
-    finally:
-        calib_capturing = False
+    file_l = CALIB_DIR_LEFT / f"calib_{calib_frame_count:02d}.png"
+    file_r = CALIB_DIR_RIGHT / f"calib_{calib_frame_count:02d}.png"
+    cv2.imwrite(str(file_l), img_left)
+    cv2.imwrite(str(file_r), img_right)
+    calib_frame_count += 1
+    print(f"  Saved ({calib_frame_count}/{MAX_CALIB_FRAMES})")
+
+    if calib_frame_count >= MAX_CALIB_FRAMES:
+        finalize_calibration()
+    else:
+        set_state(ScannerState.CALIB_READY, f"ST CALIB_READY {calib_frame_count}/{MAX_CALIB_FRAMES} {MIN_CALIB_FRAMES}")
 
 
 def finalize_calibration():
-    global calibration_mode, calib_frame_count
-
     if calib_frame_count < MIN_CALIB_FRAMES or len(calib_objpoints) < MIN_CALIB_FRAMES or calib_img_size is None:
-        print(f"Need at least {MIN_CALIB_FRAMES} frames (have {calib_frame_count}). Exiting without saving.")
-        send_status("CALIB_FAIL")
+        print(f"Need at least {MIN_CALIB_FRAMES} frames (have {calib_frame_count}). Skipping solve.")
+        outcome = "TOO_FEW"
+    else:
+        print(f"\n=== Computing ChArUco stereo calibration from {len(calib_objpoints)} frames ===")
+        set_state(ScannerState.CALIB_COMPUTE)
+        try:
+            print(f"Calibrating on {len(calib_objpoints)} valid frames (fixing k3=0)...")
+            ret_l, mtx_l, dist_l, _, _ = cv2.calibrateCamera(
+                calib_objpoints, calib_pts_l, calib_img_size, None, None, flags=cv2.CALIB_FIX_K3
+            )
+            ret_r, mtx_r, dist_r, _, _ = cv2.calibrateCamera(
+                calib_objpoints, calib_pts_r, calib_img_size, None, None, flags=cv2.CALIB_FIX_K3
+            )
+            rms, _, _, _, _, R, T, E, F = cv2.stereoCalibrate(
+                calib_objpoints, calib_pts_l, calib_pts_r,
+                mtx_l, dist_l, mtx_r, dist_r, calib_img_size,
+                flags=cv2.CALIB_FIX_INTRINSIC
+            )
+
+            print(f"Single-camera RMS: L={ret_l:.4f}px R={ret_r:.4f}px")
+            print(f"Stereo RMS reprojection error: {rms:.4f} px")
+            print(f"Translation T (mm): {T.ravel()}  baseline={float(np.linalg.norm(T)):.2f} mm")
+            y_error = compute_rectified_y_error(
+                calib_pts_l,
+                calib_pts_r,
+                mtx_l,
+                dist_l,
+                mtx_r,
+                dist_r,
+                calib_img_size,
+                R,
+                T,
+            )
+            print(
+                "Rectified Y error: "
+                f"mean={y_error['mean']:.4f}px "
+                f"p95={y_error['p95']:.4f}px "
+                f"max_frame_mean={y_error['max_frame_mean']:.4f}px"
+            )
+            if not calibration_is_acceptable(rms, y_error, T):
+                print(f"New calibration rejected; keeping existing {CALIB_OUT}")
+                outcome = "REJECTED"
+            else:
+                temp_out = CALIB_OUT.with_suffix(".tmp.npz")
+                np.savez(
+                    str(temp_out),
+                    mtxL=mtx_l,
+                    distL=dist_l,
+                    mtxR=mtx_r,
+                    distR=dist_r,
+                    R=R,
+                    T=T,
+                    E=E,
+                    F=F,
+                    rms=rms,
+                    rms_left=ret_l,
+                    rms_right=ret_r,
+                    rectified_y_error_mean=y_error["mean"],
+                    rectified_y_error_p95=y_error["p95"],
+                    rectified_y_error_max_frame_mean=y_error["max_frame_mean"],
+                    calibration_frames=len(calib_objpoints),
+                    calibration_type=np.array("charuco"),
+                    charuco_squares=np.array([CHARUCO_SQUARES_X, CHARUCO_SQUARES_Y]),
+                    square_size_mm=np.array(SQUARE_SIZE_MM),
+                    marker_size_mm=np.array(MARKER_SIZE_MM),
+                    image_size=np.array(calib_img_size),
+                )
+                temp_out.replace(CALIB_OUT)
+                print(f"Calibration saved to {CALIB_OUT}")
+                outcome = "SAVED"
+        except Exception as e:
+            print(f"Calibration compute failed: {e}")
+            outcome = "FAILED"
+
+    # Switch-level rule: never enter scan mode while the calibration switch is still toggled ON.
+    if get_desired_calib_mode():
+        print(f"Calibration ended ({outcome}); waiting for user to untoggle calibration switch.")
+        set_state(ScannerState.CALIB_WAIT_OFF, f"ST CALIB_WAIT_OFF {outcome}")
+    else:
+        set_state(ScannerState.CALIB_WAIT_OFF, f"ST CALIB_DONE_MSG {outcome}")
+        time.sleep(1.5)
         exit_calibration_mode()
-        return
-
-    print(f"\n=== Computing ChArUco stereo calibration from {len(calib_objpoints)} frames ===")
-    send_status("CALIB_COMPUTING")
-
-    print(f"Calibrating on {len(calib_objpoints)} valid frames (fixing k3=0)...")
-    ret_l, mtx_l, dist_l, _, _ = cv2.calibrateCamera(
-        calib_objpoints, calib_pts_l, calib_img_size, None, None, flags=cv2.CALIB_FIX_K3
-    )
-    ret_r, mtx_r, dist_r, _, _ = cv2.calibrateCamera(
-        calib_objpoints, calib_pts_r, calib_img_size, None, None, flags=cv2.CALIB_FIX_K3
-    )
-    rms, _, _, _, _, R, T, E, F = cv2.stereoCalibrate(
-        calib_objpoints, calib_pts_l, calib_pts_r,
-        mtx_l, dist_l, mtx_r, dist_r, calib_img_size,
-        flags=cv2.CALIB_FIX_INTRINSIC
-    )
-
-    print(f"Single-camera RMS: L={ret_l:.4f}px R={ret_r:.4f}px")
-    print(f"Stereo RMS reprojection error: {rms:.4f} px")
-    print(f"Translation T (mm): {T.ravel()}  baseline={float(np.linalg.norm(T)):.2f} mm")
-    y_error = compute_rectified_y_error(
-        calib_pts_l,
-        calib_pts_r,
-        mtx_l,
-        dist_l,
-        mtx_r,
-        dist_r,
-        calib_img_size,
-        R,
-        T,
-    )
-    print(
-        "Rectified Y error: "
-        f"mean={y_error['mean']:.4f}px "
-        f"p95={y_error['p95']:.4f}px "
-        f"max_frame_mean={y_error['max_frame_mean']:.4f}px"
-    )
-    if not calibration_is_acceptable(rms, y_error, T):
-        print(f"New calibration rejected; keeping existing {CALIB_OUT}")
-        send_status("CALIB_REJECTED")
-        exit_calibration_mode()
-        return
-
-    temp_out = CALIB_OUT.with_suffix(".tmp.npz")
-    np.savez(
-        str(temp_out),
-        mtxL=mtx_l,
-        distL=dist_l,
-        mtxR=mtx_r,
-        distR=dist_r,
-        R=R,
-        T=T,
-        E=E,
-        F=F,
-        rms=rms,
-        rms_left=ret_l,
-        rms_right=ret_r,
-        rectified_y_error_mean=y_error["mean"],
-        rectified_y_error_p95=y_error["p95"],
-        rectified_y_error_max_frame_mean=y_error["max_frame_mean"],
-        calibration_frames=len(calib_objpoints),
-        calibration_type=np.array("charuco"),
-        charuco_squares=np.array([CHARUCO_SQUARES_X, CHARUCO_SQUARES_Y]),
-        square_size_mm=np.array(SQUARE_SIZE_MM),
-        marker_size_mm=np.array(MARKER_SIZE_MM),
-        image_size=np.array(calib_img_size),
-    )
-    temp_out.replace(CALIB_OUT)
-    print(f"Calibration saved to {CALIB_OUT}")
-    send_status("CALIB_DONE")
-
-    exit_calibration_mode()
 
 
 def exit_calibration_mode():
-    global calibration_mode, calib_frame_count, calib_objpoints, calib_pts_l, calib_pts_r, calib_img_size
+    global calib_frame_count, calib_objpoints, calib_pts_l, calib_pts_r, calib_img_size
 
-    calibration_mode = False
     calib_frame_count = 0
     calib_objpoints = []
     calib_pts_l = []
@@ -1261,70 +1475,139 @@ def exit_calibration_mode():
     set_cameras_exposure(args.exposure)
 
     try:
-        if args.legacy16:
-            proj.start_scan16()
-        else:
-            proj.start_scan(NUM_PATTERNS)
+        ensure_projector_scan()
     except Exception as e:
         print(f"Projector switch back to scan failed: {e}")
+        set_state(ScannerState.WAIT_PROJ)
+        raise RuntimeError(f"Projector failed returning to scan mode: {e}") from e
 
     print("=== Returned to scan mode ===")
-    send_status("SCAN_MODE")
+    enter_scan_idle()
 
 
 # -------------------------------
-# Serial handler
+# Non-blocking Serial Handler (NEVER blocks ReaderThread!)
 # -------------------------------
+def _update_switch_level(sw_val: int):
+    global desired_calib_mode
+    new_mode = bool(sw_val)
+    with state_lock:
+        changed = (desired_calib_mode != new_mode)
+        desired_calib_mode = new_mode
+    if changed:
+        print(f"Calibration switch level -> {'ON' if new_mode else 'OFF'}")
+        fsm_wakeup.set()
+
+
 class TriggerHandler(LineReader):
     def handle_line(self, line):
+        global last_esp_pong
         line = line.strip()
+        if not line:
+            return
+
+        if line.startswith("PONG"):
+            last_esp_pong = now_s()
+            if "SW=1" in line:
+                _update_switch_level(1)
+            elif "SW=0" in line:
+                _update_switch_level(0)
+            return
+
         print(f"Serial: {line}")
 
-        if line in ("TRIGGER", "CALIB_TRIGGER", "CALIB_ON", "CALIBRATE"):
-            if (
-                camera_left is None
-                or camera_right is None
-                or not camera_left.IsOpen()
-                or not camera_right.IsOpen()
-                or camera_left.IsCameraDeviceRemoved()
-                or camera_right.IsCameraDeviceRemoved()
-            ):
-                print("Serial trigger ignored: cameras not ready")
-                send_status("WAIT_CAMERAS")
-                return
+        if line.startswith("HELLO"):
+            last_esp_pong = now_s()
+            if "SW=1" in line:
+                _update_switch_level(1)
+            elif "SW=0" in line:
+                _update_switch_level(0)
+            esp_hello_event.set()
+            fsm_wakeup.set()
+            return
 
-        if calibration_mode:
-            if line in ("TRIGGER", "CALIB_TRIGGER"):
-                capture_calibration_frame()
-            elif line in ("CALIB_OFF", "CALIBRATE"):
-                finalize_calibration()
-        else:
-            if line == "TRIGGER":
-                run_scan()
-            elif line in ("CALIB_ON", "CALIBRATE"):
-                enter_calibration_mode()
+        if line in ("SW 1", "SW=1", "CALIB_ON"):
+            _update_switch_level(1)
+            return
+
+        if line in ("SW 0", "SW=0", "CALIB_OFF"):
+            _update_switch_level(0)
+            return
+
+        if line in ("BTN", "TRIGGER", "CALIB_TRIGGER"):
+            with state_lock:
+                st = current_state
+                if st in INPUT_READY_STATES:
+                    trigger_event.set()
+                    accepted = True
+                else:
+                    accepted = False
+            if accepted:
+                fsm_wakeup.set()
+            else:
+                print(f"Ignored {line} while busy/locked in state {st.value}")
+            return
+
+
+def _check_hardware_health():
+    if ser is None or not ser.is_open:
+        raise RuntimeError("Serial port closed")
+    if camera_left is None or camera_right is None:
+        raise RuntimeError("Camera handle missing")
+    if not camera_left.IsOpen() or not camera_right.IsOpen():
+        raise RuntimeError("Camera closed")
+    if camera_left.IsCameraDeviceRemoved() or camera_right.IsCameraDeviceRemoved():
+        set_state(ScannerState.WAIT_CAM)
+        raise RuntimeError("Camera device unplugged")
 
 
 def run_runtime_once():
-    global thread
-    wait_for_serial()
-    thread = ReaderThread(ser, TriggerHandler)
-    thread.start()
-    send_status("SYSTEM_BOOT")
-    wait_for_cameras()
-    wait_for_projector_scan()
-    send_status("SCAN_MODE")
-    print("Waiting for serial trigger...")
+    wait_for_serial_and_handshake()
+    proj_for_calib = wait_for_hardware()
+
+    # Deterministic initial mode strictly follows physical calibration toggle switch
+    if get_desired_calib_mode():
+        enter_calibration_mode()
+    else:
+        if proj_for_calib:
+            ensure_projector_scan()
+        enter_scan_idle()
+
+    print("Deterministic FSM active. Waiting for trigger or switch input...")
+
     while True:
-        time.sleep(1)
-        if ser is None or not ser.is_open:
-            raise RuntimeError("Serial port closed")
-        if camera_left is None or camera_right is None:
-            raise RuntimeError("Camera handle missing")
-        if not camera_left.IsOpen() or not camera_right.IsOpen():
-            raise RuntimeError("Camera closed")
-        if camera_left.IsCameraDeviceRemoved() or camera_right.IsCameraDeviceRemoved():
-            raise RuntimeError("Camera device unplugged")
+        fsm_wakeup.wait(timeout=0.25)
+        fsm_wakeup.clear()
+        _check_hardware_health()
+
+        st = get_state()
+        want_calib = get_desired_calib_mode()
+
+        # --- Calibration mode states ---
+        if st == ScannerState.CALIB_WAIT_OFF:
+            if not want_calib:
+                exit_calibration_mode()
+            continue
+
+        if st == ScannerState.CALIB_READY:
+            if not want_calib:
+                trigger_event.clear()
+                finalize_calibration()
+            elif trigger_event.is_set():
+                trigger_event.clear()
+                capture_calibration_frame()
+            continue
+
+        # --- Scan idle / result / error / no-calib states ---
+        if st in (ScannerState.SCAN_READY, ScannerState.SCAN_RESULT, ScannerState.SCAN_ERR, ScannerState.NO_CALIB):
+            if want_calib:
+                trigger_event.clear()
+                enter_calibration_mode()
+            elif trigger_event.is_set():
+                trigger_event.clear()
+                if st != ScannerState.NO_CALIB:
+                    run_scan()
+            continue
 
 
 # -------------------------------
@@ -1338,7 +1621,7 @@ try:
             raise
         except Exception as e:
             print(f"Runtime error: {e}")
-            send_status("SYSTEM_RESTART")
+            set_state(ScannerState.RESTARTING)
             cleanup_runtime()
             time.sleep(args.device_retry_sec)
             print("Restarting scanner runtime...")
@@ -1346,7 +1629,7 @@ except KeyboardInterrupt:
     print("\nStopping...")
 finally:
     try:
-        send_status("SCAN_MODE")
+        set_state(ScannerState.RESTARTING)
         time.sleep(0.1)
     except Exception:
         pass
